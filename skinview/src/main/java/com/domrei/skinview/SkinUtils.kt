@@ -38,41 +38,54 @@ object SkinUtils {
      * Download a texture. Requires the `android.permission.INTERNET` permission in the app manifest.
      */
     suspend fun fromUrl(url: String): Bitmap = withContext(Dispatchers.IO) {
-        var currentUrl = if (url.startsWith("http://", ignoreCase = true)) {
-            url.replaceFirst("http://", "https://", ignoreCase = true)
-        } else {
-            url
-        }
-        var redirects = 0
-        while (redirects < 5) {
-            val connection = URL(currentUrl).openConnection() as HttpURLConnection
-            try {
-                connection.connectTimeout = 10_000
-                connection.readTimeout = 10_000
-                connection.instanceFollowRedirects = true
-                connection.setRequestProperty("User-Agent", "DomreiLauncher/1.0 (Android)")
-                val code = connection.responseCode
-                if (code in 300..399) {
-                    val location = connection.getHeaderField("Location")
-                    if (!location.isNullOrBlank()) {
-                        currentUrl = if (location.startsWith("http://", ignoreCase = true)) {
-                            location.replaceFirst("http://", "https://", ignoreCase = true)
-                        } else {
-                            location
+        var lastError: Throwable? = null
+        for (attempt in 0..2) {
+            var currentUrl = if (url.startsWith("http://", ignoreCase = true)) {
+                url.replaceFirst("http://", "https://", ignoreCase = true)
+            } else {
+                url
+            }
+            val result = runCatching {
+                var redirects = 0
+                while (redirects < 5) {
+                    val connection = URL(currentUrl).openConnection() as HttpURLConnection
+                    try {
+                        connection.connectTimeout = 15_000
+                        connection.readTimeout = 15_000
+                        connection.instanceFollowRedirects = true
+                        connection.setRequestProperty("User-Agent", "DomreiLauncher/1.0 (Android)")
+                        connection.setRequestProperty("Connection", "close")
+                        connection.useCaches = false
+                        val code = connection.responseCode
+                        if (code in 300..399) {
+                            val location = connection.getHeaderField("Location")
+                            if (!location.isNullOrBlank()) {
+                                currentUrl = if (location.startsWith("http://", ignoreCase = true)) {
+                                    location.replaceFirst("http://", "https://", ignoreCase = true)
+                                } else {
+                                    location
+                                }
+                                redirects++
+                                continue
+                            }
                         }
-                        redirects++
-                        continue
+                        if (code !in 200..299) {
+                            error("HTTP $code while loading $currentUrl")
+                        }
+                        return@runCatching connection.inputStream.use { fromStream(it) }
+                    } finally {
+                        connection.disconnect()
                     }
                 }
-                if (code !in 200..299) {
-                    error("HTTP $code while loading $currentUrl")
-                }
-                return@withContext connection.inputStream.use { fromStream(it) }
-            } finally {
-                connection.disconnect()
+                error("Too many redirects for $url")
+            }
+            if (result.isSuccess) return@withContext result.getOrThrow()
+            lastError = result.exceptionOrNull()
+            if (attempt < 2) {
+                kotlinx.coroutines.delay(300L * (attempt + 1))
             }
         }
-        error("Too many redirects for $url")
+        throw lastError ?: IllegalStateException("Failed to download texture $url")
     }
 
     /**

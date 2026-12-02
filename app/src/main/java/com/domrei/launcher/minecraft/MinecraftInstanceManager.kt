@@ -21,6 +21,9 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 enum class DownloadStageStatus {
@@ -46,6 +49,9 @@ data class InstallProgressSnapshot(
     val files: List<DownloadFileItem> = emptyList(),
     val isComplete: Boolean = false,
     val errorMessage: String? = null,
+    val statusTitle: String? = null,
+    val statusSubtitle: String? = null,
+    val hasTransferMetrics: Boolean = false,
 )
 
 /**
@@ -221,6 +227,375 @@ class MinecraftInstanceManager(
         )
     }
 
+    data class VerifyProgressUpdate(
+        val fraction: Float,
+        val currentFileName: String,
+        val verifiedMb: Float,
+        val totalMb: Float,
+        val isDownloading: Boolean = false,
+        val downloadedMb: Float = 0f,
+        val totalDownloadMb: Float = 0f,
+        val speedMbPerSec: Float = 0f,
+        val missingFilesCount: Int = 0,
+        val completedFilesCount: Int = 0,
+    )
+
+    private data class ArtifactCheckEntry(
+        val artifact: DownloadArtifact,
+        val fallbackSize: Long,
+    )
+
+    private data class ResolvedInstancePackage(
+        val versionJsonRelPath: String,
+        val versionJsonBytes: Long,
+        val parsedVersion: ParsedVersionPackage,
+        val parsedFabric: ParsedFabricProfile?,
+        val fabricProfileBytes: Long,
+        val assetIndexBytes: Long,
+        val assetObjects: List<DownloadArtifact>,
+    )
+
+    /**
+     * Resolves and validates the Mojang version JSON, optional Fabric profile JSON, and asset index,
+     * downloading any missing or SHA-1-invalid descriptor files from the official APIs.
+     */
+    private suspend fun resolveInstancePackage(
+        mcVersion: String,
+        isFabric: Boolean,
+        loaderVersion: String?,
+        includeAssets: Boolean,
+        preferCachedJsons: Boolean,
+        onAssetIndexStart: (String) -> Unit = {},
+        onDescriptorDownloading: (String, Long) -> Unit = { _, _ -> },
+    ): ResolvedInstancePackage {
+        val versionJsonRelPath = "versions/$mcVersion/$mcVersion.json"
+        val versionJsonFile = File(rootDir, versionJsonRelPath)
+        val cachedParsedVersion = if (preferCachedJsons && versionJsonFile.isFile && versionJsonFile.length() > 0L) {
+            runCatching {
+                OfficialMinecraftApi.parseVersionPackageJson(
+                    mcVersion,
+                    versionJsonFile.readText(Charsets.UTF_8),
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val (versionJsonBytes, parsedVersion) = if (cachedParsedVersion != null) {
+            versionJsonFile.length() to cachedParsedVersion
+        } else {
+            val manifest = OfficialMinecraftApi.fetchVersionManifest().getOrThrow()
+            val versionEntry = manifest.versions.firstOrNull { it.id == mcVersion }
+                ?: error("Minecraft version $mcVersion not found in official manifest")
+            val bytes = ensureJsonFile(
+                targetFile = versionJsonFile,
+                url = versionEntry.url,
+                expectedSha1 = versionEntry.sha1.takeIf { it.isNotEmpty() },
+                onDownloadDelta = { delta -> onDescriptorDownloading(versionJsonRelPath, delta) },
+            )
+            val parsed = OfficialMinecraftApi.parseVersionPackageJson(
+                mcVersion,
+                versionJsonFile.readText(Charsets.UTF_8),
+            )
+            bytes to parsed
+        }
+
+        var parsedFabric: ParsedFabricProfile? = null
+        var fabricProfileBytes = 0L
+        if (isFabric && !loaderVersion.isNullOrBlank()) {
+            val fabricId = "fabric-loader-$loaderVersion-$mcVersion"
+            val fabricRelPath = "versions/$fabricId/$fabricId.json"
+            val fabricProfileFile = File(rootDir, fabricRelPath)
+            val cachedParsedFabric = if (preferCachedJsons && fabricProfileFile.isFile && fabricProfileFile.length() > 0L) {
+                runCatching {
+                    OfficialMinecraftApi.parseFabricProfileJson(
+                        fabricProfileFile.readText(Charsets.UTF_8),
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (cachedParsedFabric != null) {
+                fabricProfileBytes = fabricProfileFile.length()
+                parsedFabric = cachedParsedFabric
+            } else {
+                val fabricUrl = OfficialMinecraftApi.fabricProfileJsonUrl(mcVersion, loaderVersion)
+                fabricProfileBytes = ensureJsonFile(
+                    targetFile = fabricProfileFile,
+                    url = fabricUrl,
+                    expectedSha1 = null,
+                    onDownloadDelta = { delta -> onDescriptorDownloading(fabricRelPath, delta) },
+                )
+                parsedFabric = OfficialMinecraftApi.parseFabricProfileJson(
+                    fabricProfileFile.readText(Charsets.UTF_8),
+                )
+            }
+        }
+
+        val assetIndexRelPath = "assets/indexes/${parsedVersion.assetIndex.id}.json"
+        val assetIndexFile = File(rootDir, assetIndexRelPath)
+        onAssetIndexStart(assetIndexRelPath)
+
+        val assetIndexBytes = ensureJsonFile(
+            targetFile = assetIndexFile,
+            url = parsedVersion.assetIndex.url,
+            expectedSha1 = parsedVersion.assetIndex.sha1.takeIf { it.isNotEmpty() },
+            onDownloadDelta = { delta -> onDescriptorDownloading(assetIndexRelPath, delta) },
+        )
+        val assetObjects = if (includeAssets) {
+            OfficialMinecraftApi.parseAssetIndexJson(assetIndexFile.readText(Charsets.UTF_8))
+        } else {
+            emptyList()
+        }
+
+        return ResolvedInstancePackage(
+            versionJsonRelPath = versionJsonRelPath,
+            versionJsonBytes = versionJsonBytes,
+            parsedVersion = parsedVersion,
+            parsedFabric = parsedFabric,
+            fabricProfileBytes = fabricProfileBytes,
+            assetIndexBytes = assetIndexBytes,
+            assetObjects = assetObjects,
+        )
+    }
+
+    /**
+     * Verifies all required game descriptors, client JAR, libraries, and asset objects on disk
+     * against expected sizes and SHA-1 hashes. Any missing or corrupted files are collected in a
+     * single integrity scan pass and downloaded concurrently with live byte and speed metrics.
+     */
+    suspend fun verifyAndRepairInstance(
+        instance: LauncherInstance,
+        includeAssets: Boolean = true,
+        onProgress: (VerifyProgressUpdate) -> Unit,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val isFabric = instance.loaderType == InstanceLoaderType.FABRIC &&
+                !instance.loaderVersion.isNullOrBlank()
+            val descriptorDownloading = AtomicBoolean(false)
+            val descriptorDownloadedBytes = AtomicLong(0L)
+            val descriptorStartMs = AtomicLong(0L)
+            val descriptorPaths = Collections.synchronizedSet(LinkedHashSet<String>())
+
+            onProgress(
+                VerifyProgressUpdate(
+                    fraction = 0.02f,
+                    currentFileName = "versions/${instance.mcVersion}/${instance.mcVersion}.json",
+                    verifiedMb = 0f,
+                    totalMb = 1f,
+                    isDownloading = false,
+                ),
+            )
+            val resolved = resolveInstancePackage(
+                mcVersion = instance.mcVersion,
+                isFabric = isFabric,
+                loaderVersion = instance.loaderVersion,
+                includeAssets = includeAssets,
+                preferCachedJsons = true,
+                onAssetIndexStart = { assetIndexRelPath ->
+                    onProgress(
+                        VerifyProgressUpdate(
+                            fraction = 0.04f,
+                            currentFileName = assetIndexRelPath,
+                            verifiedMb = 0f,
+                            totalMb = 1f,
+                            isDownloading = descriptorDownloading.get(),
+                        ),
+                    )
+                },
+                onDescriptorDownloading = { relPath, delta ->
+                    descriptorDownloading.set(true)
+                    descriptorStartMs.compareAndSet(0L, System.currentTimeMillis())
+                    descriptorPaths.add(relPath)
+                    val dlBytes = descriptorDownloadedBytes.addAndGet(delta).coerceAtLeast(0L)
+                    val dlMb = dlBytes / (1024f * 1024f)
+                    val elapsedSec = ((System.currentTimeMillis() - descriptorStartMs.get()).coerceAtLeast(100L)) / 1000f
+                    val speed = (dlMb / elapsedSec).coerceAtLeast(0f)
+                    val totalDlMb = dlMb.coerceAtLeast(0.05f)
+                    onProgress(
+                        VerifyProgressUpdate(
+                            fraction = 0.04f,
+                            currentFileName = relPath,
+                            verifiedMb = dlMb,
+                            totalMb = totalDlMb,
+                            isDownloading = true,
+                            downloadedMb = dlMb,
+                            totalDownloadMb = totalDlMb,
+                            speedMbPerSec = speed,
+                            missingFilesCount = descriptorPaths.size.coerceAtLeast(1),
+                            completedFilesCount = 0,
+                        ),
+                    )
+                },
+            )
+
+            val fabricLibs = resolved.parsedFabric?.libraries.orEmpty()
+            val mojangLibs = resolved.parsedVersion.libraries
+            val assetObjects = resolved.assetObjects
+            val clientTarget = File(rootDir, resolved.parsedVersion.clientJar.relativePath)
+
+            val clientBytesTotal = resolved.parsedVersion.clientJar.sizeBytes
+                .coerceAtLeast(clientTarget.length().coerceAtLeast(1L))
+            val entries = buildList {
+                add(ArtifactCheckEntry(resolved.parsedVersion.clientJar, clientBytesTotal))
+                fabricLibs.forEach { add(ArtifactCheckEntry(it, 16_384L)) }
+                mojangLibs.forEach { add(ArtifactCheckEntry(it, 16_384L)) }
+                if (includeAssets) {
+                    assetObjects.forEach { add(ArtifactCheckEntry(it, 1_024L)) }
+                }
+            }.distinctBy { it.artifact.relativePath }
+
+            val totalBytesPlanned = entries.sumOf {
+                it.artifact.sizeBytes.coerceAtLeast(it.fallbackSize)
+            }.coerceAtLeast(1L)
+
+            val checkedBytes = AtomicLong(0L)
+            val missingEntries = Collections.synchronizedList(mutableListOf<ArtifactCheckEntry>())
+            var lastScanEmitMs = 0L
+
+            fun reportScan(itemName: String, force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                if (!force && now - lastScanEmitMs < 50L) return
+                lastScanEmitMs = now
+                val done = checkedBytes.get().coerceAtMost(totalBytesPlanned)
+                val fraction = (0.05f + (done.toDouble() / totalBytesPlanned.toDouble()).toFloat() * 0.94f)
+                    .coerceIn(0.05f, 0.99f)
+                onProgress(
+                    VerifyProgressUpdate(
+                        fraction = fraction,
+                        currentFileName = itemName,
+                        verifiedMb = done / (1024f * 1024f),
+                        totalMb = bytesToMb(totalBytesPlanned),
+                        isDownloading = false,
+                    ),
+                )
+            }
+
+            reportScan(resolved.parsedVersion.clientJar.displayName, force = true)
+            coroutineScope {
+                val scanSemaphore = Semaphore(16)
+                entries.map { entry ->
+                    async(Dispatchers.IO) {
+                        scanSemaphore.withPermit {
+                            val targetFile = File(rootDir, entry.artifact.relativePath)
+                            val plannedSize = entry.artifact.sizeBytes.coerceAtLeast(entry.fallbackSize)
+                            if (isValidCachedFile(targetFile, entry.artifact.sha1, entry.artifact.sizeBytes)) {
+                                checkedBytes.addAndGet(targetFile.length().coerceAtLeast(plannedSize))
+                            } else {
+                                missingEntries.add(entry)
+                                checkedBytes.addAndGet(plannedSize)
+                            }
+                            reportScan(entry.artifact.displayName)
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            if (missingEntries.isNotEmpty()) {
+                val missingSnapshot = missingEntries.toList()
+                val missingCount = missingSnapshot.size
+                val missingBytesTotal = missingSnapshot.sumOf {
+                    it.artifact.sizeBytes.coerceAtLeast(it.fallbackSize)
+                }.coerceAtLeast(1L)
+                val downloadStartMs = System.currentTimeMillis()
+                val downloadedBytes = AtomicLong(0L)
+                val completedFiles = AtomicInteger(0)
+                var lastDownloadEmitMs = 0L
+
+                fun reportDownload(itemName: String, force: Boolean = false) {
+                    val now = System.currentTimeMillis()
+                    if (!force && now - lastDownloadEmitMs < 50L) return
+                    lastDownloadEmitMs = now
+                    val dlBytes = downloadedBytes.get().coerceAtLeast(0L)
+                    val dlMb = dlBytes / (1024f * 1024f)
+                    val totalDlMb = bytesToMb(missingBytesTotal).coerceAtLeast(dlMb)
+                    val elapsedSec = ((now - downloadStartMs).coerceAtLeast(100L)) / 1000f
+                    val speed = (dlMb / elapsedSec).coerceAtLeast(0f)
+                    val dlFraction = (dlBytes.toDouble() / missingBytesTotal.toDouble())
+                        .toFloat()
+                        .coerceIn(0f, 0.999f)
+                    onProgress(
+                        VerifyProgressUpdate(
+                            fraction = dlFraction,
+                            currentFileName = itemName,
+                            verifiedMb = dlMb,
+                            totalMb = totalDlMb,
+                            isDownloading = true,
+                            downloadedMb = dlMb,
+                            totalDownloadMb = totalDlMb,
+                            speedMbPerSec = speed,
+                            missingFilesCount = missingCount,
+                            completedFilesCount = completedFiles.get().coerceAtMost(missingCount),
+                        ),
+                    )
+                }
+
+                reportDownload(missingSnapshot.first().artifact.displayName, force = true)
+                val concurrency = if (missingCount > 16) 16 else 8
+                coroutineScope {
+                    val downloadSemaphore = Semaphore(concurrency)
+                    missingSnapshot.map { entry ->
+                        async(Dispatchers.IO) {
+                            downloadSemaphore.withPermit {
+                                val targetFile = File(rootDir, entry.artifact.relativePath)
+                                downloadArtifactWithRetry(
+                                    artifact = entry.artifact,
+                                    targetFile = targetFile,
+                                    skipInitialCacheCheck = true,
+                                    onBytesDelta = { delta ->
+                                        if (delta > 0L && entry.artifact.sizeBytes <= 0L) {
+                                            downloadedBytes.addAndGet(delta.coerceAtMost(entry.fallbackSize))
+                                        } else {
+                                            downloadedBytes.addAndGet(delta)
+                                        }
+                                        reportDownload(entry.artifact.displayName)
+                                    },
+                                )
+                                completedFiles.incrementAndGet()
+                                reportDownload(entry.artifact.displayName, force = true)
+                            }
+                        }
+                    }.awaitAll()
+                }
+
+                val finalTotalMb = bytesToMb(missingBytesTotal).coerceAtLeast(
+                    downloadedBytes.get() / (1024f * 1024f),
+                )
+                val elapsedSec = ((System.currentTimeMillis() - downloadStartMs).coerceAtLeast(100L)) / 1000f
+                onProgress(
+                    VerifyProgressUpdate(
+                        fraction = 1f,
+                        currentFileName = instance.name,
+                        verifiedMb = finalTotalMb,
+                        totalMb = finalTotalMb,
+                        isDownloading = true,
+                        downloadedMb = finalTotalMb,
+                        totalDownloadMb = finalTotalMb,
+                        speedMbPerSec = (finalTotalMb / elapsedSec).coerceAtLeast(0f),
+                        missingFilesCount = missingCount,
+                        completedFilesCount = missingCount,
+                    ),
+                )
+            } else {
+                val hadDescriptorDownload = descriptorDownloading.get()
+                val descriptorMb = descriptorDownloadedBytes.get() / (1024f * 1024f)
+                onProgress(
+                    VerifyProgressUpdate(
+                        fraction = 1f,
+                        currentFileName = instance.name,
+                        verifiedMb = totalBytesPlanned / (1024f * 1024f),
+                        totalMb = bytesToMb(totalBytesPlanned),
+                        isDownloading = hadDescriptorDownload,
+                        downloadedMb = descriptorMb,
+                        totalDownloadMb = if (hadDescriptorDownload) descriptorMb.coerceAtLeast(0.05f) else 0f,
+                        missingFilesCount = if (hadDescriptorDownload) descriptorPaths.size.coerceAtLeast(1) else 0,
+                        completedFilesCount = if (hadDescriptorDownload) descriptorPaths.size.coerceAtLeast(1) else 0,
+                    ),
+                )
+            }
+        }
+    }
+
     /**
      * Downloads all official Minecraft (and optional Fabric) files for the requested instance
      * and persists it on disk.
@@ -300,6 +675,8 @@ class MinecraftInstanceManager(
                     files = stages.toList(),
                     isComplete = isComplete,
                     errorMessage = errorMsg,
+                    statusSubtitle = if (isFabric) "Fabric $loaderVersion • $mcVersion" else "Vanilla • $mcVersion",
+                    hasTransferMetrics = true,
                 ),
             )
         }
@@ -307,21 +684,39 @@ class MinecraftInstanceManager(
         val result = runCatching {
             emitSnapshot("versions/$mcVersion/$mcVersion.json", force = true)
 
-            // 1. Resolve version entry from official version_manifest_v2.json
-            val manifest = OfficialMinecraftApi.fetchVersionManifest().getOrThrow()
-            val versionEntry = manifest.versions.firstOrNull { it.id == mcVersion }
-                ?: error("Minecraft version $mcVersion not found in official manifest")
-
-            // 2. Download & verify <mcVersion>.json
-            val versionJsonRelPath = "versions/$mcVersion/$mcVersion.json"
-            val versionJsonFile = File(rootDir, versionJsonRelPath)
-            val versionJsonBytes = ensureJsonFile(
-                targetFile = versionJsonFile,
-                url = versionEntry.url,
-                expectedSha1 = versionEntry.sha1.takeIf { it.isNotEmpty() },
+            // 1-4. Resolve & verify version JSON, optional Fabric profile, and assetIndex JSON
+            var latestResolvedAssetIndexPath = "assets/indexes/..."
+            val resolved = resolveInstancePackage(
+                mcVersion = mcVersion,
+                isFabric = isFabric,
+                loaderVersion = loaderVersion,
+                includeAssets = includeAssets,
+                preferCachedJsons = false,
+                onAssetIndexStart = { assetIndexRelPath ->
+                    latestResolvedAssetIndexPath = assetIndexRelPath
+                    stages[versionJsonIdx] = DownloadFileItem(
+                        fileName = "versions/$mcVersion/$mcVersion.json",
+                        sizeMb = bytesToMb(File(rootDir, "versions/$mcVersion/$mcVersion.json").length().coerceAtLeast(1L)),
+                        progress = 1f,
+                        status = DownloadStageStatus.DONE,
+                    )
+                    stages[assetIndexIdx] = DownloadFileItem(
+                        fileName = assetIndexRelPath,
+                        sizeMb = 0.5f,
+                        progress = 0.2f,
+                        status = DownloadStageStatus.DOWNLOADING,
+                    )
+                    emitSnapshot(assetIndexRelPath, force = true)
+                },
             )
-            val versionJsonStr = versionJsonFile.readText(Charsets.UTF_8)
-            val parsedVersion = OfficialMinecraftApi.parseVersionPackageJson(mcVersion, versionJsonStr)
+            val versionJsonRelPath = resolved.versionJsonRelPath
+            val versionJsonBytes = resolved.versionJsonBytes
+            val parsedVersion = resolved.parsedVersion
+            val parsedFabric = resolved.parsedFabric
+            val fabricProfileBytes = resolved.fabricProfileBytes
+            val assetIndexRelPath = latestResolvedAssetIndexPath
+            val assetIndexBytes = resolved.assetIndexBytes
+            val assetObjects = resolved.assetObjects
 
             stages[versionJsonIdx] = DownloadFileItem(
                 fileName = versionJsonRelPath,
@@ -329,46 +724,6 @@ class MinecraftInstanceManager(
                 progress = 1f,
                 status = DownloadStageStatus.DONE,
             )
-
-            // 3. If Fabric, download & parse Fabric profile JSON
-            var parsedFabric: ParsedFabricProfile? = null
-            var fabricProfileBytes = 0L
-            if (isFabric && fabricIdx >= 0) {
-                val fabricId = "fabric-loader-$loaderVersion-$mcVersion"
-                val fabricProfileFile = File(rootDir, "versions/$fabricId/$fabricId.json")
-                val fabricUrl = OfficialMinecraftApi.fabricProfileJsonUrl(mcVersion, loaderVersion!!)
-                fabricProfileBytes = ensureJsonFile(
-                    targetFile = fabricProfileFile,
-                    url = fabricUrl,
-                    expectedSha1 = null,
-                )
-                parsedFabric = OfficialMinecraftApi.parseFabricProfileJson(
-                    fabricProfileFile.readText(Charsets.UTF_8),
-                )
-            }
-
-            // 4. Download & verify assetIndex JSON
-            val assetIndexRelPath = "assets/indexes/${parsedVersion.assetIndex.id}.json"
-            val assetIndexFile = File(rootDir, assetIndexRelPath)
-            stages[assetIndexIdx] = DownloadFileItem(
-                fileName = assetIndexRelPath,
-                sizeMb = bytesToMb(parsedVersion.assetIndex.sizeBytes.coerceAtLeast(1L)),
-                progress = 0.2f,
-                status = DownloadStageStatus.DOWNLOADING,
-            )
-            emitSnapshot(assetIndexRelPath, force = true)
-
-            val assetIndexBytes = ensureJsonFile(
-                targetFile = assetIndexFile,
-                url = parsedVersion.assetIndex.url,
-                expectedSha1 = parsedVersion.assetIndex.sha1.takeIf { it.isNotEmpty() },
-            )
-            val assetObjects = if (includeAssets) {
-                OfficialMinecraftApi.parseAssetIndexJson(assetIndexFile.readText(Charsets.UTF_8))
-            } else {
-                emptyList()
-            }
-
             stages[assetIndexIdx] = DownloadFileItem(
                 fileName = assetIndexRelPath,
                 sizeMb = bytesToMb(assetIndexBytes),
@@ -586,10 +941,11 @@ class MinecraftInstanceManager(
     private suspend fun downloadArtifactWithRetry(
         artifact: DownloadArtifact,
         targetFile: File,
+        skipInitialCacheCheck: Boolean = false,
         onBytesDelta: (Long) -> Unit,
     ) {
         // Skip already-valid files on disk
-        if (isValidCachedFile(targetFile, artifact.sha1, artifact.sizeBytes)) {
+        if (!skipInitialCacheCheck && isValidCachedFile(targetFile, artifact.sha1, artifact.sizeBytes)) {
             val existingSize = targetFile.length().coerceAtLeast(artifact.sizeBytes)
             if (existingSize > 0L) onBytesDelta(existingSize)
             return
@@ -630,6 +986,7 @@ class MinecraftInstanceManager(
         targetFile: File,
         url: String,
         expectedSha1: String?,
+        onDownloadDelta: (Long) -> Unit = {},
     ): Long {
         currentCoroutineContext().ensureActive()
         if (isValidCachedFile(targetFile, expectedSha1, expectedSize = 0L)) {
@@ -639,7 +996,7 @@ class MinecraftInstanceManager(
             urlString = url,
             targetFile = targetFile,
             expectedSha1 = expectedSha1,
-            onBytesDelta = {},
+            onBytesDelta = onDownloadDelta,
         )
     }
 
@@ -649,11 +1006,41 @@ class MinecraftInstanceManager(
         expectedSize: Long,
     ): Boolean {
         if (!file.isFile || file.length() <= 0L) return false
+        if (hasValidDomreiPatchMarker(file)) return true
         if (expectedSize > 0L && file.length() != expectedSize) return false
         if (!expectedSha1.isNullOrBlank()) {
             return computeSha1(file).equals(expectedSha1, ignoreCase = true)
         }
         return true
+    }
+
+    /**
+     * Compatibility-patched libraries (such as `oshi-core`, `text2speech`, and `authlib`) carry a
+     * Domrei patch marker `<jar>.domrei_patch_vN` whose contents store `<markerSuffix>:<patchedSha1>`.
+     * Accepting that verified patched SHA-1 prevents instance verification from overwriting Android
+     * compatibility patches with unpatched Mojang JARs while leaving stale markers behind.
+     */
+    private fun hasValidDomreiPatchMarker(file: File): Boolean {
+        if (!file.name.endsWith(".jar")) return false
+        val parent = file.parentFile ?: return false
+        val markerPrefix = "${file.name}.$DOMREI_PATCH_MARKER_PREFIX"
+        val markers = parent.listFiles { _, name -> name.startsWith(markerPrefix) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+        val actualSha1 = computeSha1(file)
+        return markers.any { marker ->
+            val markerSuffix = marker.name.removePrefix("${file.name}.")
+            val expectedContent = "$markerSuffix:$actualSha1"
+            runCatching { marker.readText().trim().equals(expectedContent, ignoreCase = true) }
+                .getOrDefault(false)
+        }
+    }
+
+    private fun clearDomreiPatchMarkers(file: File) {
+        val parent = file.parentFile ?: return
+        val markerPrefix = "${file.name}.$DOMREI_PATCH_MARKER_PREFIX"
+        parent.listFiles { _, name -> name.startsWith(markerPrefix) }
+            ?.forEach { it.delete() }
     }
 
     private suspend fun streamDownloadToFile(
@@ -714,6 +1101,7 @@ class MinecraftInstanceManager(
                 tempFile.copyTo(targetFile, overwrite = true)
                 tempFile.delete()
             }
+            clearDomreiPatchMarkers(targetFile)
             return totalRead
         } catch (t: Throwable) {
             tempFile.delete()
@@ -736,6 +1124,8 @@ class MinecraftInstanceManager(
     }
 
     companion object {
+        private const val DOMREI_PATCH_MARKER_PREFIX = "domrei_patch_"
+
         fun resolveDefaultRootDir(context: Context): File {
             val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
             val targetDir = File(baseDir, "minecraft")

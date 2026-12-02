@@ -25,11 +25,18 @@ data class GameLaunchRequest(
     val maxMemoryMb: Int = 2048,
     val windowWidth: Int = 1920,
     val windowHeight: Int = 1080,
+    val resolutionScale: Int = 100,
     val preferredRuntime: JavaRuntimeVersion? = null,
     val preferredRenderer: RendererType? = null,
-    val requestMaxRefreshRate: Boolean = false,
+    val preferredRendererDescriptorId: String? = null,
+    val requestMaxRefreshRate: Boolean = true,
     val useSystemVulkanDriver: Boolean = false,
+    val vulkanDriverLibPath: String? = null,
+    val vulkanIcdPath: String? = null,
     val useSurfaceViewRendering: Boolean = true,
+    val sustainedPerformanceMode: Boolean = false,
+    val surfaceVsync: Boolean = false,
+    val jvmGcMode: JvmGcMode = JvmGcMode.G1_TUNED,
     val extraJvmArgs: List<String> = emptyList(),
     val extraGameArgs: List<String> = emptyList()
 ) {
@@ -62,9 +69,14 @@ data class MinecraftLaunchSpec(
     val environment: Map<String, String>,
     val windowWidth: Int = 1920,
     val windowHeight: Int = 1080,
-    val requestMaxRefreshRate: Boolean = false,
+    val resolutionScale: Int = 100,
+    val requestMaxRefreshRate: Boolean = true,
     val useSystemVulkanDriver: Boolean = false,
-    val useSurfaceViewRendering: Boolean = true
+    val vulkanDriverLibPath: String? = null,
+    val vulkanIcdPath: String? = null,
+    val useSurfaceViewRendering: Boolean = true,
+    val sustainedPerformanceMode: Boolean = false,
+    val surfaceVsync: Boolean = false
 ) {
     val classpathString: String
         get() = classpathEntries.joinToString(File.pathSeparator) { it.absolutePath }

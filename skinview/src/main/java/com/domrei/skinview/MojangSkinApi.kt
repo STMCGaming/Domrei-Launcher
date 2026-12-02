@@ -167,21 +167,30 @@ object MojangSkinApi {
     }
 
     private fun httpGet(urlString: String): String? {
-        val url = URL(urlString)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "DomreiSkinViewer/1.0")
-        }
-        return try {
-            when (conn.responseCode) {
-                HttpURLConnection.HTTP_OK -> conn.inputStream.bufferedReader().use { it.readText() }
-                HttpURLConnection.HTTP_NO_CONTENT, HttpURLConnection.HTTP_NOT_FOUND, 429 -> null
-                else -> null
+        for (attempt in 0..1) {
+            val url = URL(urlString)
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12_000
+                readTimeout = 12_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "DomreiSkinViewer/1.0")
+                setRequestProperty("Connection", "close")
+                useCaches = false
             }
-        } finally {
-            conn.disconnect()
+            try {
+                when (val code = conn.responseCode) {
+                    HttpURLConnection.HTTP_OK -> return conn.inputStream.bufferedReader().use { it.readText() }
+                    HttpURLConnection.HTTP_NO_CONTENT, HttpURLConnection.HTTP_NOT_FOUND -> return null
+                    429, in 500..599 -> Unit
+                    else -> return null
+                }
+            } catch (_: Throwable) {
+                if (attempt >= 1) return null
+            } finally {
+                conn.disconnect()
+            }
+            Thread.sleep(300)
         }
+        return null
     }
 }

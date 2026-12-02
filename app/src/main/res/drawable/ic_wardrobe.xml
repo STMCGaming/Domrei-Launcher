@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Coat hanger hook -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M9.6,6.4A2.4,2.4 0,1 1,14.08,7.6L12,8.8V10.2"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Coat hanger shoulders -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,10.2L3.8,16.5C3.4,16.85 3.65,17.6 4.25,17.6H19.75C20.35,17.6 20.6,16.85 20.2,16.5Z"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -1,0 +1,28 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Angled editing pencil body & nib -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M15.8,4.6L19.4,8.2L10.0,17.6L5.0,19.0L6.4,14.0Z"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Cap band -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M13.7,6.7L17.3,10.3"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Name baseline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M13,20H19.5"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+</vector>

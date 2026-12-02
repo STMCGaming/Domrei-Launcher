@@ -12,6 +12,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import com.domrei.uicomponents.DomreiUiColors
+import com.domrei.uicomponents.DomreiUiTheme
 
 private val DarkColorScheme = darkColorScheme(
     primary = LauncherColorTokens.DefaultAccent,
@@ -59,11 +61,56 @@ fun DomreiLauncherTheme(
         error = launcherColors.error,
     )
 
-    CompositionLocalProvider(LocalLauncherColors provides launcherColors) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = Typography,
-            content = content,
+    val domreiUiColors = remember(launcherColors) {
+        DomreiUiColors(
+            accent = launcherColors.accent,
+            accentSecondary = launcherColors.accentSecondary,
+            onAccent = launcherColors.onAccent,
+            accentContainer = launcherColors.accentContainer,
+            accentBorder = launcherColors.accentBorder,
+            accentBorderStrong = launcherColors.accentBorderStrong,
+            textPrimary = launcherColors.textPrimary,
+            textSecondary = launcherColors.textSecondary,
+            textMuted = launcherColors.textMuted,
+            textSubtle = launcherColors.textSubtle,
+            textDim = launcherColors.textDim,
+            textDisabled = launcherColors.textDisabled,
+            textActionDisabled = launcherColors.textActionDisabled,
+            surfaceCard = launcherColors.surfaceCard,
+            surfaceCardSelected = launcherColors.surfaceCardSelected,
+            surfaceControl = launcherColors.surfaceButton,
+            surfaceControlSubtle = launcherColors.surfaceButtonSubtle,
+            surfaceControlSelected = launcherColors.surfaceButtonSelected,
+            surfaceControlDisabled = launcherColors.surfaceButtonDisabled,
+            surfaceInput = launcherColors.surfaceInput,
+            surfaceInputFocused = launcherColors.surfaceInputFocused,
+            surfaceBadge = launcherColors.surfaceBadge,
+            borderDefault = launcherColors.borderDefault,
+            borderSubtle = launcherColors.borderSubtle,
+            borderControl = launcherColors.borderButton,
+            borderControlStrong = launcherColors.borderButtonStrong,
+            borderModal = launcherColors.borderModal,
+            borderSelected = launcherColors.borderSelectedCard,
+            divider = launcherColors.divider,
+            dividerEdge = launcherColors.railDividerTop,
+            dividerCenter = launcherColors.railDividerMid,
+            success = launcherColors.success,
+            successContainer = launcherColors.success.copy(alpha = 0.16f),
+            successBorder = launcherColors.success.copy(alpha = 0.45f),
+            error = launcherColors.error,
+            errorText = launcherColors.errorText,
+            errorContainer = launcherColors.errorContainer,
+            errorBorder = launcherColors.errorBorder,
         )
+    }
+
+    CompositionLocalProvider(LocalLauncherColors provides launcherColors) {
+        DomreiUiTheme(colors = domreiUiColors) {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                typography = Typography,
+                content = content,
+            )
+        }
     }
 }

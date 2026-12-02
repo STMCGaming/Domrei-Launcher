@@ -4,12 +4,12 @@
  */
 package org.lwjgl.glfw;
 
-import com.movtery.zalithlauncher.CursorRegistry;
-
-import android.util.*;
-
 import java.lang.reflect.*;
 import java.nio.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.annotation.*;
 
@@ -24,7 +24,6 @@ import static org.lwjgl.system.Checks.*;
 import static org.lwjgl.system.JNI.*;
 import static org.lwjgl.system.MemoryStack.*;
 import static org.lwjgl.system.MemoryUtil.*;
-import java.util.*;
 
 public class GLFW
 {
@@ -542,7 +541,7 @@ public class GLFW
 
     private static double mGLFWInitialTime;
 
-    private static ArrayMap<Long, GLFWWindowProperties> mGLFWWindowMap;
+    private static Map<Long, GLFWWindowProperties> mGLFWWindowMap;
     public static boolean mGLFWIsInputReady;
     private static boolean mGLFWInputPumping;
     private static boolean mGLFWWindowVisibleOnCreation = true;
@@ -564,9 +563,9 @@ public class GLFW
             e.printStackTrace();
         }
         mGLFWErrorCallback = GLFWErrorCallback.createPrint();
-        mGLFWKeyCodes = new ArrayMap<>();
+        mGLFWKeyCodes = new HashMap<>();
 
-        mGLFWWindowMap = new ArrayMap<>();
+        mGLFWWindowMap = Collections.synchronizedMap(new LinkedHashMap<>());
 
         mGLFWVideoMode = new GLFWVidMode(ByteBuffer.allocateDirect(GLFWVidMode.SIZEOF));
         memPutInt(mGLFWVideoMode.address() + mGLFWVideoMode.WIDTH, mGLFWWindowWidth);
@@ -641,25 +640,7 @@ public class GLFW
     }
 
     private static SharedLibrary loadDomreiEglLibrary() {
-        String[] candidates = new String[] {
-            System.getenv("POJAVEXEC_EGL"),
-            System.getenv("LIBGL_EGL"),
-            "libEGL.so"
-        };
-        for (String candidate : candidates) {
-            if (candidate == null || candidate.isEmpty()) continue;
-            try {
-                SharedLibrary lib = Library.loadNative(GLFW.class, "org.lwjgl.glfw", candidate);
-                if (lib.getFunctionAddress("eglCreateContext") != 0L && lib.getFunctionAddress("eglMakeCurrent") != 0L) {
-                    System.out.println("[DomreiGLFW] Using EGL library: " + candidate + " (" + lib.getName() + ")");
-                    return lib;
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        SharedLibrary fallback = Library.loadNative(GLFW.class, "org.lwjgl.glfw", "libEGL.so");
-        System.out.println("[DomreiGLFW] Using fallback EGL library: libEGL.so");
-        return fallback;
+        return org.lwjgl.domrei.DomreiNativeBridge.getEglLib();
     }
 
     private static final SharedLibrary GLFW = loadDomreiEglLibrary();
@@ -684,9 +665,14 @@ public class GLFW
     private static long sEglConfig = 0L;
     private static long sEglSurface = 0L;
     private static long sCurrentContext = 0L;
-    private static final java.util.concurrent.ConcurrentHashMap<Long, Long> sWindowSurfaceMap = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Long> sWindowSurfaceMap = new ConcurrentHashMap<>();
+    private static final AtomicLong sNextCursorHandle = new AtomicLong(1L);
+    private static final ConcurrentHashMap<Long, Integer> sCursorShapes = new ConcurrentHashMap<>();
+    private static volatile SharedLibrary sGlFallbackLib = null;
+    private static volatile boolean sGlFallbackTried = false;
     private static java.nio.MappedByteBuffer sInputMmap = null;
     private static int sInputLastReadIdx = 0;
+    private static volatile boolean sCursorGrabbed = false;
 
     private static void domreiPollInput() {
         try {
@@ -699,13 +685,9 @@ public class GLFW
                 sInputMmap = raf.getChannel().map(java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, 1024);
                 sInputMmap.order(java.nio.ByteOrder.LITTLE_ENDIAN);
                 sInputLastReadIdx = sInputMmap.getInt(0);
+                sInputMmap.putInt(8, sCursorGrabbed ? 1 : 0);
             }
             long win = mainContext;
-            if (win != 0L) {
-                GLFWWindowProperties props = mGLFWWindowMap.get(win);
-                int cursorMode = (props != null) ? props.inputModes.getOrDefault(GLFW_CURSOR, GLFW_CURSOR_NORMAL) : GLFW_CURSOR_NORMAL;
-                sInputMmap.putInt(8, cursorMode == GLFW_CURSOR_DISABLED ? 1 : 0);
-            }
             int writeIdx = sInputMmap.getInt(0);
             if (writeIdx - sInputLastReadIdx > 32) {
                 sInputLastReadIdx = writeIdx - 32;
@@ -764,33 +746,10 @@ public class GLFW
 
     private static synchronized boolean domreiEglInit() {
         try {
-            String wStr = System.getProperty("domrei.window.width", System.getenv("DOMREI_WINDOW_WIDTH"));
-            String hStr = System.getProperty("domrei.window.height", System.getenv("DOMREI_WINDOW_HEIGHT"));
-            int w = (wStr != null && !wStr.isEmpty()) ? Integer.parseInt(wStr) : 1920;
-            int h = (hStr != null && !hStr.isEmpty()) ? Integer.parseInt(hStr) : 1080;
+            int w = org.lwjgl.domrei.DomreiNativeBridge.getWindowWidth();
+            int h = org.lwjgl.domrei.DomreiNativeBridge.getWindowHeight();
             internalChangeMonitorSize(w, h);
-
-            long eglGetDisplay = apiGetFunctionAddress(GLFW, "eglGetDisplay");
-            long eglInitialize = apiGetFunctionAddress(GLFW, "eglInitialize");
-            long eglBindAPI = GLFW.getFunctionAddress("eglBindAPI");
-            sEglDisplay = invokePP(0L, eglGetDisplay);
-            if (sEglDisplay == 0L) {
-                System.err.println("[DomreiGLFW] eglGetDisplay returned EGL_NO_DISPLAY");
-                return false;
-            }
-            try (MemoryStack stack = stackPush()) {
-                IntBuffer maj = stack.mallocInt(1);
-                IntBuffer min = stack.mallocInt(1);
-                int ok = invokePPPI(sEglDisplay, memAddress(maj), memAddress(min), eglInitialize);
-                if (ok == 0) {
-                    System.err.println("[DomreiGLFW] eglInitialize failed");
-                    return false;
-                }
-                if (eglBindAPI != 0L) {
-                    invokeI(0x30A0, eglBindAPI); // EGL_OPENGL_ES_API
-                }
-            }
-            return true;
+            return org.lwjgl.domrei.DomreiNativeBridge.ensureEglInitialized();
         } catch (Throwable t) {
             t.printStackTrace();
             return false;
@@ -798,123 +757,25 @@ public class GLFW
     }
 
     private static synchronized long domreiEglCreateContext(long shareContext) {
-        try (MemoryStack stack = stackPush()) {
-            if (sEglDisplay == 0L && !domreiEglInit()) {
-                return 0L;
-            }
-            long eglChooseConfig = apiGetFunctionAddress(GLFW, "eglChooseConfig");
-            long eglCreatePbufferSurface = apiGetFunctionAddress(GLFW, "eglCreatePbufferSurface");
-            long eglCreateWindowSurface = apiGetFunctionAddress(GLFW, "eglCreateWindowSurface");
-            long eglCreateContext = apiGetFunctionAddress(GLFW, "eglCreateContext");
-
-            String nativeWinStr = System.getProperty("domrei.egl.nativeWindow", System.getenv("DOMREI_NATIVE_WINDOW"));
-            long nativeWin = 0L;
-            if (nativeWinStr != null && !nativeWinStr.isEmpty()) {
-                try { nativeWin = Long.parseLong(nativeWinStr); } catch (NumberFormatException ignored) {}
-            }
-            int surfaceTypeBit = (nativeWin != 0L) ? 0x0004 /* EGL_WINDOW_BIT */ : 0x0001 /* EGL_PBUFFER_BIT */;
-
-            if (sEglConfig == 0L) {
-                IntBuffer attribs = stack.ints(
-                    0x3024, 8, // EGL_RED_SIZE
-                    0x3023, 8, // EGL_GREEN_SIZE
-                    0x3022, 8, // EGL_BLUE_SIZE
-                    0x3021, 8, // EGL_ALPHA_SIZE
-                    0x3025, 24, // EGL_DEPTH_SIZE
-                    0x3026, 8, // EGL_STENCIL_SIZE
-                    0x3033, surfaceTypeBit, // EGL_SURFACE_TYPE
-                    0x3040, 0x0040, // EGL_RENDERABLE_TYPE = EGL_OPENGL_ES3_BIT
-                    0x3038 // EGL_NONE
-                );
-                PointerBuffer configs = stack.mallocPointer(1);
-                IntBuffer numConfigs = stack.mallocInt(1);
-                int ok = invokePPPPPI(sEglDisplay, memAddress(attribs), memAddress(configs), 1, memAddress(numConfigs), eglChooseConfig);
-                if (ok == 0 || numConfigs.get(0) == 0) {
-                    IntBuffer fallbackAttribs = stack.ints(
-                        0x3024, 8,
-                        0x3023, 8,
-                        0x3022, 8,
-                        0x3025, 16,
-                        0x3040, 0x0004,
-                        0x3038
-                    );
-                    invokePPPPPI(sEglDisplay, memAddress(fallbackAttribs), memAddress(configs), 1, memAddress(numConfigs), eglChooseConfig);
-                }
-                sEglConfig = configs.get(0);
-            }
-
-            long surface = sEglSurface;
-            if (surface == 0L) {
-                if (nativeWin != 0L) {
-                    IntBuffer winAttribs = stack.ints(0x3038); // EGL_NONE
-                    surface = invokePPPPP(sEglDisplay, sEglConfig, nativeWin, memAddress(winAttribs), eglCreateWindowSurface);
-                    System.out.println("[DomreiGLFW] Attached EGL WindowSurface=0x" + Long.toHexString(surface) + " to ANativeWindow=0x" + Long.toHexString(nativeWin));
-                }
-                if (surface == 0L) {
-                    IntBuffer pbufAttribs = stack.ints(
-                        0x3057, Math.max(1, mGLFWWindowWidth), // EGL_WIDTH
-                        0x3056, Math.max(1, mGLFWWindowHeight), // EGL_HEIGHT
-                        0x3038 // EGL_NONE
-                    );
-                    surface = invokePPPP(sEglDisplay, sEglConfig, memAddress(pbufAttribs), eglCreatePbufferSurface);
-                    System.out.println("[DomreiGLFW] Fallback EGL PbufferSurface=0x" + Long.toHexString(surface));
-                }
-                sEglSurface = surface;
-            }
-
-            IntBuffer ctxAttribs = stack.ints(
-                0x3098, 3, // EGL_CONTEXT_CLIENT_VERSION = 3
-                0x3038 // EGL_NONE
-            );
-            long ctx = invokePPPPP(sEglDisplay, sEglConfig, shareContext, memAddress(ctxAttribs), eglCreateContext);
-            if (ctx != 0L) {
-                sWindowSurfaceMap.put(ctx, surface);
-                System.out.println("[DomreiGLFW] Created EGL context=0x" + Long.toHexString(ctx) + ", surface=0x" + Long.toHexString(surface) + " (" + mGLFWWindowWidth + "x" + mGLFWWindowHeight + ")");
-            } else {
-                System.err.println("[DomreiGLFW] eglCreateContext returned 0!");
-            }
-            return ctx;
-        } catch (Throwable t) {
-            t.printStackTrace();
-            return 0L;
-        }
+        return org.lwjgl.domrei.DomreiNativeBridge.createEglContext(shareContext);
     }
 
     private static synchronized void domreiEglMakeCurrent(long window) {
-        if (sEglDisplay == 0L) return;
-        long eglMakeCurrent = apiGetFunctionAddress(GLFW, "eglMakeCurrent");
-        if (window == 0L) {
-            invokePPPPI(sEglDisplay, 0L, 0L, 0L, eglMakeCurrent);
-            sCurrentContext = 0L;
-            return;
-        }
-        Long surfaceObj = sWindowSurfaceMap.get(window);
-        long surface = (surfaceObj != null && surfaceObj != 0L) ? surfaceObj : sEglSurface;
-        invokePPPPI(sEglDisplay, surface, surface, window, eglMakeCurrent);
-        sCurrentContext = window;
+        org.lwjgl.domrei.DomreiNativeBridge.makeEglCurrent(window);
+        sCurrentContext = org.lwjgl.domrei.DomreiNativeBridge.getCurrentContext();
     }
 
     private static void domreiEglSwapBuffers(long window) {
-        if (sEglDisplay == 0L || window == 0L) return;
-        Long surfaceObj = sWindowSurfaceMap.get(window);
-        long surface = (surfaceObj != null && surfaceObj != 0L) ? surfaceObj : sEglSurface;
-        if (surface == 0L) return;
-        long eglSwapBuffers = apiGetFunctionAddress(GLFW, "eglSwapBuffers");
-        invokePPI(sEglDisplay, surface, eglSwapBuffers);
+        org.lwjgl.domrei.DomreiNativeBridge.swapEglBuffers(window);
     }
 
     private static void domreiEglSwapInterval(int interval) {
-        if (sEglDisplay == 0L) return;
-        long eglSwapInterval = apiGetFunctionAddress(GLFW, "eglSwapInterval");
-        invokePI(sEglDisplay, interval, eglSwapInterval);
+        org.lwjgl.domrei.DomreiNativeBridge.setEglSwapInterval(interval);
     }
 
     private static synchronized void domreiEglTerminate() {
-        if (sEglDisplay != 0L) {
-            long eglTerminate = apiGetFunctionAddress(GLFW, "eglTerminate");
-            invokePI(sEglDisplay, eglTerminate);
-            sEglDisplay = 0L;
-        }
+        org.lwjgl.domrei.DomreiNativeBridge.terminateEgl();
+        sCurrentContext = 0L;
     }
 
     public static SharedLibrary getLibrary() {
@@ -1296,24 +1157,20 @@ public class GLFW
         domreiEglSwapInterval(interval);
     }
 
-    // private static double mTime = 0d;
     public static double glfwGetTime() {
-        // Boardwalk: just use system timer
-        // System.out.println("glfwGetTime");
-        return (System.nanoTime() - mGLFWInitialTime) / 1.e9;
+        return (System.nanoTime() - mGLFWInitialTime) / 1.0e9;
     }
 
     public static void glfwSetTime(double time) {
-        mGLFWInitialTime = System.nanoTime() - (long) time;
+        mGLFWInitialTime = System.nanoTime() - (long) (time * 1.0e9);
     }
 
     public static long glfwGetTimerValue() {
-        return System.currentTimeMillis();
+        return System.nanoTime();
     }
 
     public static long glfwGetTimerFrequency() {
-        // FIXME set correct value!!
-        return 60;
+        return 1_000_000_000L;
     }
 
     // GLFW Window functions
@@ -1350,14 +1207,17 @@ public class GLFW
         int glMajor = 3;
         int glMinor = 3;
         // Custom defaults for specific renderers
-        String glDriver = System.getenv("POJAV_RENDERER");
-        if (glDriver.equals("vulkan_zink")) {
+        String glDriver = org.lwjgl.domrei.DomreiNativeBridge.getActiveRendererId();
+        if ("vulkan_zink".equals(glDriver) || "opengles3_desktopgl_zink_kopper".equals(glDriver)) {
             glMajor = 4;
             glMinor = 6;
-        } else if (glDriver.equals("gallium_virgl")) {
+        } else if ("gallium_virgl".equals(glDriver) || "gallium_freedreno".equals(glDriver)) {
             glMajor = 4;
             glMinor = 3;
-        } else if (glDriver.equals("opengles3")) {
+        } else if ("opengles3".equals(glDriver)
+                || "opengles3_krypton".equals(glDriver)
+                || "opengles3_mg".equals(glDriver)
+                || "opengles3_mobileglues".equals(glDriver)) {
             glMajor = 4;
             glMinor = 0;
         }
@@ -1416,6 +1276,7 @@ public class GLFW
 //            // We finished getting the driver info, we can return it back to its original state now
 //            glfwMakeContextCurrent(oldPtr);
 //        }
+        win.windowAttribs.put(GLFW_CLIENT_API, GLFW_OPENGL_API);
         win.windowAttribs.put(GLFW_CONTEXT_VERSION_MAJOR, glMajor);
         win.windowAttribs.put(GLFW_CONTEXT_VERSION_MINOR, glMinor);
         mGLFWWindowMap.put(ptr, win);
@@ -1440,7 +1301,13 @@ public class GLFW
             System.out.println("GLFW: Warning: failed to remove window " + window);
             e.printStackTrace();
         }
-        nglfwSetShowingWindow(mGLFWWindowMap.size() == 0 ? 0 : mGLFWWindowMap.keyAt(mGLFWWindowMap.size() - 1));
+        long lastWindow = 0L;
+        synchronized (mGLFWWindowMap) {
+            for (Long key : mGLFWWindowMap.keySet()) {
+                lastWindow = key;
+            }
+        }
+        nglfwSetShowingWindow(lastWindow);
     }
 
     public static void glfwDefaultWindowHints() {
@@ -1580,16 +1447,19 @@ public class GLFW
     public static void glfwPostEmptyEvent() {}
 
     public static int glfwGetInputMode(@NativeType("GLFWwindow *") long window, int mode) {
-        return internalGetWindow(window).inputModes.get(mode);
+        return internalGetWindow(window).inputModes.getOrDefault(mode, GLFW_FALSE);
     }
 
     public static void glfwSetInputMode(@NativeType("GLFWwindow *") long window, int mode, int value) {
         if (mode == GLFW_CURSOR) {
-            switch (value) {
-                case GLFW_CURSOR_DISABLED:
-                    CallbackBridge.nativeSetGrabbing(true);
-                    break;
-                default: CallbackBridge.nativeSetGrabbing(false);
+            boolean grabbed = (value == GLFW_CURSOR_DISABLED);
+            sCursorGrabbed = grabbed;
+            CallbackBridge.nativeSetGrabbing(grabbed);
+            if (sInputMmap != null) {
+                try {
+                    sInputMmap.putInt(8, grabbed ? 1 : 0);
+                } catch (Throwable ignored) {
+                }
             }
         }
 
@@ -1644,14 +1514,20 @@ public class GLFW
     }*/
 
     public static long glfwCreateCursor(@NativeType("const GLFWimage *") GLFWImage image, int xhot, int yhot) {
-        return CursorRegistry.getDefaultCursor();
+        long handle = sNextCursorHandle.getAndIncrement();
+        sCursorShapes.put(handle, 0);
+        return handle;
     }
     public static long glfwCreateStandardCursor(int shape) {
-        return CursorRegistry.registerCursor(shape);
+        long handle = sNextCursorHandle.getAndIncrement();
+        sCursorShapes.put(handle, shape);
+        return handle;
     }
-    public static void glfwDestroyCursor(@NativeType("GLFWcursor *") long cursor) {}
+    public static void glfwDestroyCursor(@NativeType("GLFWcursor *") long cursor) {
+        sCursorShapes.remove(cursor);
+    }
     public static void glfwSetCursor(@NativeType("GLFWwindow *") long window, @NativeType("GLFWcursor *") long cursor) {
-        CallbackBridge.nativeSetCursorShape(CursorRegistry.getShape(cursor));
+        CallbackBridge.nativeSetCursorShape(cursor == 0L ? 0 : sCursorShapes.getOrDefault(cursor, 0));
     }
 
     public static boolean glfwRawMouseMotionSupported() {
@@ -1868,17 +1744,76 @@ public class GLFW
 
     @NativeType("int")
     public static boolean glfwExtensionSupported(@NativeType("char const *") CharSequence ext) {
-        //return Arrays.stream(glGetString(GL_EXTENSIONS).split(" ")).anyMatch(ext::equals);
-        // Fast path, but will return true if one has the same prefix
+        if (ext == null || ext.length() == 0) {
+            return false;
+        }
+        String target = ext.toString();
         String string = glGetString(GL_EXTENSIONS);
-        return string != null && string.contains(ext);
+        if (string != null && !string.isEmpty()) {
+            int start = 0;
+            int len = string.length();
+            while (start < len) {
+                int space = string.indexOf(' ', start);
+                int end = (space < 0) ? len : space;
+                if (end - start == target.length() && string.regionMatches(start, target, 0, target.length())) {
+                    return true;
+                }
+                start = end + 1;
+            }
+            return false;
+        }
+        try {
+            int numExt = glGetInteger(0x821D /* GL_NUM_EXTENSIONS */);
+            for (int i = 0; i < numExt; i++) {
+                String entry = glGetStringi(GL_EXTENSIONS, i);
+                if (target.equals(entry)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static SharedLibrary getGlFallbackLibrary() {
+        if (!sGlFallbackTried) {
+            synchronized (GLFW.class) {
+                if (!sGlFallbackTried) {
+                    String libName = System.getProperty("org.lwjgl.opengl.libname");
+                    if (libName != null && !libName.isEmpty()) {
+                        try {
+                            sGlFallbackLib = Library.loadNative(GLFW.class, "org.lwjgl.opengl", libName);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    sGlFallbackTried = true;
+                }
+            }
+        }
+        return sGlFallbackLib;
     }
 
     public static long glfwGetProcAddress(@NativeType("char const *") ByteBuffer procname) {
-        throw new UnsupportedOperationException("Unimplemented!");
+        if (procname == null) {
+            return 0L;
+        }
+        int pos = procname.position();
+        int limit = procname.limit();
+        int len = 0;
+        while (pos + len < limit && procname.get(pos + len) != 0) {
+            len++;
+        }
+        if (len == 0) {
+            return 0L;
+        }
+        byte[] bytes = new byte[len];
+        for (int i = 0; i < len; i++) {
+            bytes[i] = procname.get(pos + i);
+        }
+        return glfwGetProcAddress(new String(bytes, StandardCharsets.US_ASCII));
     }
 
     public static long glfwGetProcAddress(@NativeType("char const *") CharSequence procname) {
-        throw new UnsupportedOperationException("Unimplemented!");
+        return org.lwjgl.domrei.DomreiNativeBridge.getGlProcAddress(procname != null ? procname.toString() : "");
     }
 }

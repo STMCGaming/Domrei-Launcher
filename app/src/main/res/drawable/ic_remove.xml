@@ -1,0 +1,36 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Trash handle -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M9.5,5.5V4.1C9.5,3.49 9.99,3 10.6,3H13.4C14.01,3 14.5,3.49 14.5,4.1V5.5"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Trash lid -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.5,5.5H19.5"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Bin bucket -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M6.5,5.5L7.4,19.1C7.47,20.17 8.36,21 9.43,21H14.57C15.64,21 16.53,20.17 16.6,19.1L17.5,5.5"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Inner ribs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M10.2,10V16.5M13.8,10V16.5"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+</vector>

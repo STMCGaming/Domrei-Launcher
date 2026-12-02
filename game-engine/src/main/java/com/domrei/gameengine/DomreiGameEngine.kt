@@ -10,6 +10,7 @@ import com.domrei.gameengine.renderer.PreparedRenderer
 import com.domrei.gameengine.renderer.RendererDescriptor
 import com.domrei.gameengine.renderer.RendererManager
 import com.domrei.gameengine.renderer.RendererType
+import com.domrei.gameengine.renderer.VulkanDriverManager
 import com.domrei.gameengine.runtime.DomreiJliRunner
 import com.domrei.gameengine.runtime.DomreiJvmService
 import com.domrei.gameengine.runtime.InstalledJavaRuntime
@@ -56,6 +57,7 @@ data class GameEngineStatus(
     val activeInstanceName: String? = null,
     val activeRuntime: JavaRuntimeVersion? = null,
     val activeRenderer: RendererType? = null,
+    val activeRendererDisplayName: String? = null,
     val exitCode: Int? = null,
     val errorMessage: String? = null
 )
@@ -74,13 +76,17 @@ class DomreiGameEngine(
     val jdkManager: JdkManager,
     val rendererManager: RendererManager,
     val logManager: EngineLogManager = EngineLogManager(File(jdkManager.runtimesDir.parentFile ?: jdkManager.runtimesDir, "logs")),
-    private val appContext: Context? = null
+    private val appContext: Context? = null,
+    val vulkanDriverManager: VulkanDriverManager = VulkanDriverManager(
+        File(jdkManager.runtimesDir.parentFile ?: jdkManager.runtimesDir, "vulkan_drivers"),
+    ),
 ) {
     constructor(context: Context) : this(
         jdkManager = JdkManager(context),
         rendererManager = RendererManager(context),
         logManager = EngineLogManager(context),
-        appContext = context.applicationContext
+        appContext = context.applicationContext,
+        vulkanDriverManager = VulkanDriverManager(context),
     )
 
     private val _status = MutableStateFlow(GameEngineStatus())
@@ -131,10 +137,16 @@ class DomreiGameEngine(
                 ?.takeIf { it > 0 }
             val targetRuntimeVersion = request.preferredRuntime
                 ?: JdkManager.selectRuntimeForMinecraft(request.minecraftVersion, jsonJavaMajor)
-            val targetRendererDescriptor = if (request.preferredRenderer != null && request.preferredRenderer != RendererType.CUSTOM_PLUGIN) {
-                RendererDescriptor.fromBuiltIn(request.preferredRenderer)
-            } else {
-                rendererManager.getSelectedRendererDescriptor()
+            val targetRendererDescriptor = when {
+                !request.preferredRendererDescriptorId.isNullOrBlank() -> {
+                    val all = rendererManager.getAvailableRenderers()
+                    all.firstOrNull { it.id.equals(request.preferredRendererDescriptorId, ignoreCase = true) }
+                        ?: rendererManager.getSelectedRendererDescriptor()
+                }
+                request.preferredRenderer != null && request.preferredRenderer != RendererType.CUSTOM_PLUGIN -> {
+                    RendererDescriptor.fromBuiltIn(request.preferredRenderer)
+                }
+                else -> rendererManager.getSelectedRendererDescriptor()
             }
             val targetRendererType = targetRendererDescriptor.effectiveType
 
@@ -144,7 +156,8 @@ class DomreiGameEngine(
                 progress = 0.05f,
                 activeInstanceName = request.instanceName,
                 activeRuntime = targetRuntimeVersion,
-                activeRenderer = targetRendererType
+                activeRenderer = targetRendererType,
+                activeRendererDisplayName = targetRendererDescriptor.displayName
             )
             onProgress("Preparing ${targetRuntimeVersion.displayName}...", 0.05f)
 
@@ -168,11 +181,14 @@ class DomreiGameEngine(
                 progress = 0.62f
             )
 
+            val useLwjgl34 = requiresLwjgl34(baseJson, fabricJson)
+
             val preparedRenderer = rendererManager.prepareRenderer(
                 descriptor = targetRendererDescriptor,
                 abi = abi,
                 mobileGluesConfig = mobileGluesConfig,
-                kryptonConfig = kryptonConfig
+                kryptonConfig = kryptonConfig,
+                useLwjgl34 = useLwjgl34
             ) { stage, fraction ->
                 val overall = 0.62f + fraction * 0.25f
                 _status.value = _status.value.copy(
@@ -191,8 +207,22 @@ class DomreiGameEngine(
             )
             onProgress("Building launch command & classpath...", 0.90f)
 
+            val selectedCustomVulkan = if (!request.useSystemVulkanDriver && request.vulkanDriverLibPath.isNullOrBlank()) {
+                vulkanDriverManager.getSelectedDriver()
+            } else {
+                null
+            }
+            val effectiveRequest = if (selectedCustomVulkan != null) {
+                request.copy(
+                    vulkanDriverLibPath = selectedCustomVulkan.primaryLibFile.absolutePath,
+                    vulkanIcdPath = selectedCustomVulkan.icdFile.absolutePath,
+                )
+            } else {
+                request
+            }
+
             val spec = buildLaunchSpecFromJson(
-                request = request,
+                request = effectiveRequest,
                 baseJson = baseJson,
                 fabricJson = fabricJson,
                 runtime = installedRuntime,
@@ -240,7 +270,8 @@ class DomreiGameEngine(
         val assetIndexId = baseJson.optJSONObject("assetIndex")?.optString("id")?.takeIf { it.isNotBlank() }
             ?: baseJson.optString("assets").ifBlank { request.minecraftVersion }
 
-        val androidLwjglJars = rendererManager.getAndroidLwjglJars()
+        val useLwjgl34 = requiresLwjgl34(baseJson, fabricJson)
+        val androidLwjglJars = rendererManager.getAndroidLwjglJars(useLwjgl34)
         val skipDesktopLwjgl = androidLwjglJars.isNotEmpty()
 
         // Resolve and deduplicate Maven libraries (Fabric libraries take precedence over Vanilla)
@@ -263,9 +294,16 @@ class DomreiGameEngine(
 
         applyAndroidCompatibilityPatches(classpathEntries)
 
+        val customVulkanDir = if (!request.useSystemVulkanDriver && !request.vulkanDriverLibPath.isNullOrBlank()) {
+            File(request.vulkanDriverLibPath).parentFile?.takeIf { it.isDirectory }?.absolutePath
+        } else {
+            null
+        }
         val combinedLibPath = buildList {
             runtime.libJvmSo?.parentFile?.let { add(it.absolutePath) }
             runtime.libraryDirs.forEach { add(it.absolutePath) }
+            customVulkanDir?.let { add(it) }
+            add(renderer.lwjglNativesDir.absolutePath)
             add(renderer.nativeLibDir.absolutePath)
             add(nativesDir.absolutePath)
             appContext?.applicationInfo?.nativeLibraryDir?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -274,6 +312,9 @@ class DomreiGameEngine(
             add("/vendor/$sysLibDir")
             add("/vendor/$sysLibDir/hw")
             add("/system_ext/$sysLibDir")
+            listOf("/vendor/$sysLibDir/egl", "/odm/$sysLibDir").forEach { extraDir ->
+                if (File(extraDir).isDirectory) add(extraDir)
+            }
         }.distinct().joinToString(File.pathSeparator)
 
         val isOfflineToken = request.accessToken.isBlank() ||
@@ -305,24 +346,50 @@ class DomreiGameEngine(
             "resolution_height" to request.windowHeight.toString()
         )
 
+        val extraArgs = request.extraJvmArgs.filter { it.isNotBlank() }
+        val customSetsXms = extraArgs.any { it.startsWith("-Xms") }
+        val customSetsXmx = extraArgs.any { it.startsWith("-Xmx") }
+        val customSetsGc = extraArgs.any { arg ->
+            arg == "-XX:+UseG1GC" ||
+                arg == "-XX:+UseZGC" ||
+                arg == "-XX:+UseShenandoahGC" ||
+                arg == "-XX:+UseParallelGC" ||
+                arg == "-XX:+UseSerialGC" ||
+                arg == "-XX:+UseConcMarkSweepGC"
+        }
+
+        val effectiveMaxMemoryMb = request.maxMemoryMb.coerceAtLeast(256)
+        val effectiveMinMemoryMb = request.minMemoryMb.coerceIn(128, effectiveMaxMemoryMb)
+
         val jvmArgs = mutableListOf<String>()
-        jvmArgs += "-Xms${request.minMemoryMb}M"
-        jvmArgs += "-Xmx${request.maxMemoryMb}M"
-        jvmArgs += "-XX:+UseG1GC"
-        jvmArgs += "-XX:+ParallelRefProcEnabled"
-        jvmArgs += "-XX:MaxGCPauseMillis=200"
-        jvmArgs += "-XX:+UnlockExperimentalVMOptions"
-        jvmArgs += "-XX:+DisableExplicitGC"
+        if (!customSetsXms) {
+            jvmArgs += "-Xms${effectiveMinMemoryMb}M"
+        }
+        if (!customSetsXmx) {
+            jvmArgs += "-Xmx${effectiveMaxMemoryMb}M"
+        }
+        jvmArgs += MinecraftPerformanceOptimizer.buildOptimizedJvmFlags(
+            runtime = runtime.version,
+            maxMemoryMb = effectiveMaxMemoryMb,
+            gcMode = request.jvmGcMode,
+            extraArgs = extraArgs,
+            customSetsGc = customSetsGc
+        )
+        val lwjglLibPath = listOf(renderer.lwjglNativesDir.absolutePath, renderer.nativeLibDir.absolutePath)
+            .distinct()
+            .joinToString(File.pathSeparator)
         jvmArgs += "-Djava.library.path=$combinedLibPath"
-        jvmArgs += "-Dorg.lwjgl.librarypath=${renderer.nativeLibDir.absolutePath}${File.pathSeparator}$combinedLibPath"
+        jvmArgs += "-Dorg.lwjgl.librarypath=$lwjglLibPath${File.pathSeparator}$combinedLibPath"
         if (runtime.version == JavaRuntimeVersion.JRE_8) {
             jvmArgs += "-Djna.nosys=true"
         } else {
-            jvmArgs += "-Djna.boot.library.path=${renderer.nativeLibDir.absolutePath}"
+            jvmArgs += "-Djna.boot.library.path=$lwjglLibPath"
             jvmArgs += "-Djna.nosys=false"
         }
         jvmArgs += "-Dorg.lwjgl.system.SharedLibraryExtractPath=${nativesDir.absolutePath}"
         jvmArgs += "-Dorg.lwjgl.system.allocator=system"
+        jvmArgs += "-Dorg.lwjgl.spvc.libname=spirv-cross-c-shared"
+        jvmArgs += "-Dorg.lwjgl.freetype.libname=${File(renderer.lwjglNativesDir, "libfreetype.so").absolutePath}"
         jvmArgs += "-Dglfwstub.windowWidth=${request.windowWidth}"
         jvmArgs += "-Dglfwstub.windowHeight=${request.windowHeight}"
         jvmArgs += "-Ddomrei.window.width=${request.windowWidth}"
@@ -335,10 +402,16 @@ class DomreiGameEngine(
         jvmArgs += "-Duser.dir=${request.instanceGameDir.absolutePath}"
         jvmArgs += "-Dos.name=Linux"
         jvmArgs += "-Dos.version=Android-${Build.VERSION.RELEASE ?: "14"}"
+        jvmArgs += "-Doshi.os.linux.allowudev=false"
+        jvmArgs += "-Doshi.os.linux.procfs.logwarning=false"
         jvmArgs += "-Djdk.lang.Process.launchMechanism=FORK"
         jvmArgs += "-Dminecraft.launcher.brand=Domrei-Launcher"
         jvmArgs += "-Dminecraft.launcher.version=1.0"
         jvmArgs += "-Dfml.earlyprogresswindow=false"
+        jvmArgs += "-Ddomrei.surfaceVsync=${request.surfaceVsync}"
+        if (extraArgs.none { it.startsWith("-Dsodium.checks.issue2561=") }) {
+            jvmArgs += "-Dsodium.checks.issue2561=false"
+        }
 
         renderer.jvmSystemProperties.forEach { (key, value) ->
             jvmArgs += "-D$key=$value"
@@ -348,6 +421,8 @@ class DomreiGameEngine(
             // library path via /system/lib64 and /vendor/lib64) instead of a bundled one.
             jvmArgs += "-Dorg.lwjgl.vulkan.libname=libvulkan.so"
             jvmArgs += "-Ddomrei.system.vulkan=true"
+        } else if (!request.vulkanDriverLibPath.isNullOrBlank()) {
+            jvmArgs += "-Ddomrei.vulkan.driver=${request.vulkanDriverLibPath}"
         }
 
         val jsonJvmArgs = mutableListOf<String>()
@@ -368,12 +443,12 @@ class DomreiGameEngine(
         }
         jvmArgs += filteredJsonJvmArgs
 
+        jvmArgs += extraArgs
+
         if (jvmArgs.none { it == "-cp" || it == "-classpath" }) {
             jvmArgs += "-cp"
             jvmArgs += placeholders.getValue("classpath")
         }
-
-        jvmArgs += request.extraJvmArgs
 
         val gameArgs = mutableListOf<String>()
         val baseGameArray = baseJson.optJSONObject("arguments")?.optJSONArray("game")
@@ -410,9 +485,24 @@ class DomreiGameEngine(
         environment["DOMREI_WINDOW_WIDTH"] = request.windowWidth.toString()
         environment["DOMREI_WINDOW_HEIGHT"] = request.windowHeight.toString()
         environment.putAll(renderer.environmentVars)
+        environment["DOMREI_SURFACE_VSYNC"] = if (request.surfaceVsync) "1" else "0"
+        if (!request.surfaceVsync) {
+            environment.putIfAbsent("vblank_mode", "0")
+            environment.putIfAbsent("LIBGL_VSYNC", "0")
+        }
         if (request.useSystemVulkanDriver) {
             environment["DOMREI_SYSTEM_VULKAN"] = "1"
+            environment["POJAV_ZINK_PREFER_SYSTEM_DRIVER"] = "1"
             environment["POJAV_VULKAN_DRIVER"] = "system"
+        } else if (!request.vulkanDriverLibPath.isNullOrBlank()) {
+            environment["DOMREI_CUSTOM_VULKAN_LIB"] = request.vulkanDriverLibPath
+            environment["POJAV_ZINK_PREFER_SYSTEM_DRIVER"] = "0"
+            environment["POJAV_VULKAN_DRIVER"] = request.vulkanDriverLibPath
+            environment["LIBVULKAN_FREEDRENO_PATH"] = request.vulkanDriverLibPath
+            if (!request.vulkanIcdPath.isNullOrBlank()) {
+                environment["VK_ICD_FILENAMES"] = request.vulkanIcdPath
+                environment["VK_DRIVER_FILES"] = request.vulkanIcdPath
+            }
         }
 
         return MinecraftLaunchSpec(
@@ -432,9 +522,14 @@ class DomreiGameEngine(
             environment = environment,
             windowWidth = request.windowWidth,
             windowHeight = request.windowHeight,
+            resolutionScale = request.resolutionScale.coerceIn(25, 100),
             requestMaxRefreshRate = request.requestMaxRefreshRate,
             useSystemVulkanDriver = request.useSystemVulkanDriver,
-            useSurfaceViewRendering = request.useSurfaceViewRendering
+            vulkanDriverLibPath = if (request.useSystemVulkanDriver) null else request.vulkanDriverLibPath,
+            vulkanIcdPath = if (request.useSystemVulkanDriver) null else request.vulkanIcdPath,
+            useSurfaceViewRendering = request.useSurfaceViewRendering,
+            sustainedPerformanceMode = request.sustainedPerformanceMode,
+            surfaceVsync = request.surfaceVsync
         )
     }
 
@@ -445,6 +540,7 @@ class DomreiGameEngine(
     suspend fun launchGame(
         request: GameLaunchRequest,
         scope: CoroutineScope,
+        onLaunchGameActivity: (suspend (Context, Intent) -> Unit)? = null,
         onProgress: (String, Float) -> Unit = { _, _ -> }
     ): Result<MinecraftLaunchSpec> {
         val latestLogFile = logManager.startNewSession(request.instanceName)
@@ -460,6 +556,9 @@ class DomreiGameEngine(
 
                 DomreiJliRunner.enforceReadOnlyExecutablePermissions(spec.runtime.execHomeDir)
                 DomreiJliRunner.enforceReadOnlyExecutablePermissions(spec.renderer.nativeLibDir)
+                if (spec.renderer.lwjglNativesDir != spec.renderer.nativeLibDir) {
+                    DomreiJliRunner.enforceReadOnlyExecutablePermissions(spec.renderer.lwjglNativesDir)
+                }
 
                 appendLog("[DomreiEngine] Launching OpenJDK via JLI_Launch: ${spec.runtime.libJliSo?.absolutePath ?: spec.runtime.javaExecutable.absolutePath}")
                 appendLog("[DomreiEngine] Renderer: ${spec.renderer.type.displayName} (${spec.renderer.nativeLibFile.name})")
@@ -477,35 +576,52 @@ class DomreiGameEngine(
                     val initialLogPointer = if (latestLogFile.isFile) latestLogFile.length() else 0L
 
                     val gameActivityIntent = Intent(context, GameActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_NO_ANIMATION
+                        )
                         putExtra(DomreiJvmService.EXTRA_SPEC_FILE_PATH, specFile.absolutePath)
                         putExtra(DomreiJvmService.EXTRA_LOG_FILE_PATH, latestLogFile.absolutePath)
                     }
-                    context.startActivity(gameActivityIntent)
+                    if (onLaunchGameActivity != null) {
+                        withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            onLaunchGameActivity(context, gameActivityIntent)
+                        }
+                    } else {
+                        context.startActivity(gameActivityIntent)
+                    }
 
+                    val activeLabel = spec.renderer.customDisplayName ?: spec.renderer.type.displayName
                     _status.value = GameEngineStatus(
                         state = GameEngineState.RUNNING,
-                        stageMessage = "Running ${spec.instanceName} (${spec.renderer.type.displayName})",
+                        stageMessage = "Running ${spec.instanceName} ($activeLabel)",
                         progress = 1.0f,
                         activeInstanceName = spec.instanceName,
                         activeRuntime = spec.runtime.version,
-                        activeRenderer = spec.renderer.type
+                        activeRenderer = spec.renderer.type,
+                        activeRendererDisplayName = activeLabel
                     )
 
                     monitorJob = scope.launch(Dispatchers.IO) {
                         var filePointer = initialLogPointer
+                        val pendingLines = mutableListOf<String>()
                         while (isActive) {
                             if (latestLogFile.isFile && latestLogFile.length() > filePointer) {
+                                pendingLines.clear()
                                 runCatching {
                                     RandomAccessFile(latestLogFile, "r").use { raf ->
                                         raf.seek(filePointer)
                                         var line = raf.readLine()
                                         while (line != null) {
-                                            appendLog(line, writeToLatestFile = false)
+                                            pendingLines += line
                                             line = raf.readLine()
                                         }
                                         filePointer = raf.filePointer
                                     }
+                                }
+                                if (pendingLines.isNotEmpty()) {
+                                    appendLogBatch(pendingLines, writeToLatestFile = false)
                                 }
                             }
                             if (exitFile.isFile) {
@@ -522,7 +638,7 @@ class DomreiGameEngine(
                                 )
                                 break
                             }
-                            delay(120L)
+                            delay(250L)
                         }
                     }
                 } else {
@@ -536,13 +652,15 @@ class DomreiGameEngine(
                     val process = processBuilder.start()
                     activeProcess = process
 
+                    val activeLabel = spec.renderer.customDisplayName ?: spec.renderer.type.displayName
                     _status.value = GameEngineStatus(
                         state = GameEngineState.RUNNING,
-                        stageMessage = "Running ${spec.instanceName} (${spec.renderer.type.displayName})",
+                        stageMessage = "Running ${spec.instanceName} ($activeLabel)",
                         progress = 1.0f,
                         activeInstanceName = spec.instanceName,
                         activeRuntime = spec.runtime.version,
-                        activeRenderer = spec.renderer.type
+                        activeRenderer = spec.renderer.type,
+                        activeRendererDisplayName = activeLabel
                     )
 
                     monitorJob = scope.launch(Dispatchers.IO) {
@@ -631,6 +749,19 @@ class DomreiGameEngine(
             current + line
         }
         _logs.value = updated
+    }
+
+    private fun appendLogBatch(lines: List<String>, writeToLatestFile: Boolean = true) {
+        if (lines.isEmpty()) return
+        if (writeToLatestFile) {
+            lines.forEach { logManager.appendLogLine(it, writeToLatest = true) }
+        }
+        val combined = _logs.value + lines
+        _logs.value = if (combined.size > MAX_LOG_LINES) {
+            combined.takeLast(MAX_LOG_LINES)
+        } else {
+            combined
+        }
     }
 
     private fun collectLibrariesFromJson(
@@ -749,6 +880,32 @@ class DomreiGameEngine(
         return allowed
     }
 
+    /**
+     * Returns true when the Minecraft/Fabric version JSON declares LWJGL 3.4+ (`org.lwjgl:lwjgl-sdl`
+     * or `org.lwjgl:lwjgl:3.4`+) instead of LWJGL 3.3.3.
+     */
+    fun requiresLwjgl34(baseJson: JSONObject, fabricJson: JSONObject? = null): Boolean {
+        val arrays = listOfNotNull(fabricJson?.optJSONArray("libraries"), baseJson.optJSONArray("libraries"))
+        for (array in arrays) {
+            for (i in 0 until array.length()) {
+                val name = array.optJSONObject(i)?.optString("name", "") ?: continue
+                if (name.startsWith("org.lwjgl:lwjgl-sdl:")) {
+                    return true
+                }
+                if (name.startsWith("org.lwjgl:lwjgl:") || name.startsWith("org.lwjgl:lwjgl-opengl:")) {
+                    val version = name.split(":").getOrNull(2)?.substringBefore('-') ?: continue
+                    val parts = version.split(".")
+                    val major = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                    val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    if (major > 3 || (major == 3 && minor >= 4)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private fun mavenCoordinateKey(coords: String): String {
         val parts = coords.split(":")
         if (parts.size < 3) return coords
@@ -782,6 +939,10 @@ class DomreiGameEngine(
         restoreCorruptedLegacyJars(classpathEntries, bridgeJar)
 
         val overrideEntries = mutableMapOf<String, ByteArray>()
+        val openGl34Entries = mutableMapOf<String, ByteArray>()
+        val vulkan34Entries = mutableMapOf<String, ByteArray>()
+        val sdlBridgeEntries = mutableMapOf<String, ByteArray>()
+        val glfwBridgeEntries = mutableMapOf<String, ByteArray>()
         runCatching {
             ZipFile(bridgeJar).use { zip ->
                 val standardNames = listOf(
@@ -797,6 +958,47 @@ class DomreiGameEngine(
                     val entry = zip.getEntry(name) ?: continue
                     zip.getInputStream(entry).use { input ->
                         overrideEntries[name] = input.readBytes()
+                    }
+                }
+
+                // LWJGL 3.4.1 OpenGL patch (uses glDeleteSync instead of 3.3.3's nglDeleteSync)
+                overrideEntries["org/lwjgl/opengl/PojavRendererInit.class"]?.let { bytes ->
+                    openGl34Entries["org/lwjgl/opengl/PojavRendererInit.class"] = bytes
+                }
+                zip.getEntry("patches/opengl34/org/lwjgl/opengl/GL32C.class")?.let { entry ->
+                    zip.getInputStream(entry).use { input ->
+                        openGl34Entries["org/lwjgl/opengl/GL32C.class"] = input.readBytes()
+                    }
+                }
+                zip.getEntry("patches/vulkan34/org/lwjgl/vulkan/VK.class")?.let { entry ->
+                    zip.getInputStream(entry).use { input ->
+                        vulkan34Entries["org/lwjgl/vulkan/VK.class"] = input.readBytes()
+                    }
+                }
+
+                // LWJGL 3.4.1 Pure-Java SDL3 + Domrei EGL/input bridge classes
+                val allEntries = zip.entries()
+                while (allEntries.hasMoreElements()) {
+                    val entry = allEntries.nextElement()
+                    if (entry.isDirectory || !entry.name.endsWith(".class")) continue
+                    val entryName = entry.name
+                    if (entryName.startsWith("org/lwjgl/sdl/") ||
+                        entryName.startsWith("org/lwjgl/domrei/") ||
+                        entryName == "org/lwjgl/glfw/CallbackBridge.class"
+                    ) {
+                        zip.getInputStream(entry).use { input ->
+                            sdlBridgeEntries[entryName] = input.readBytes()
+                        }
+                    }
+                    if (entryName == "org/lwjgl/glfw/GLFW.class" ||
+                        entryName == "org/lwjgl/glfw/GLFW\$Functions.class" ||
+                        entryName == "org/lwjgl/glfw/GLFWWindowProperties.class" ||
+                        entryName == "org/lwjgl/glfw/CallbackBridge.class" ||
+                        entryName.startsWith("org/lwjgl/domrei/")
+                    ) {
+                        zip.getInputStream(entry).use { input ->
+                            glfwBridgeEntries[entryName] = input.readBytes()
+                        }
                     }
                 }
 
@@ -822,78 +1024,147 @@ class DomreiGameEngine(
                 }
             }
         }
-        if (overrideEntries.isEmpty()) return
+        if (overrideEntries.isEmpty() &&
+            openGl34Entries.isEmpty() &&
+            vulkan34Entries.isEmpty() &&
+            sdlBridgeEntries.isEmpty() &&
+            glfwBridgeEntries.isEmpty()
+        ) {
+            return
+        }
+
+        val isLwjgl34 = classpathEntries.any {
+            it.name.startsWith("lwjgl-3.4.") || it.name.startsWith("lwjgl-sdl")
+        }
+        val merged34Entries = linkedMapOf<String, ByteArray>().apply {
+            putAll(openGl34Entries)
+            putAll(vulkan34Entries)
+            putAll(glfwBridgeEntries)
+            putAll(sdlBridgeEntries)
+        }
+        val merged33Entries = linkedMapOf<String, ByteArray>().apply {
+            putAll(overrideEntries.filterKeys { it.startsWith("org/lwjgl/opengl/") })
+            putAll(glfwBridgeEntries)
+            putAll(sdlBridgeEntries.filterKeys { it.startsWith("org/lwjgl/domrei/") })
+        }
+
+        if (isLwjgl34) {
+            openGl34Entries["org/lwjgl/opengl/GL32C.class"]?.let { gl32c34Bytes ->
+                val needsBridgeUpdate = runCatching {
+                    ZipFile(bridgeJar).use { zip ->
+                        val existing = zip.getEntry("org/lwjgl/opengl/GL32C.class")
+                            ?.let { entry -> zip.getInputStream(entry).use { it.readBytes() } }
+                        existing == null || !existing.contentEquals(gl32c34Bytes)
+                    }
+                }.getOrDefault(false)
+                if (needsBridgeUpdate) {
+                    runCatching {
+                        rewriteJarEntries(bridgeJar, mapOf("org/lwjgl/opengl/GL32C.class" to gl32c34Bytes))
+                    }
+                }
+            }
+        }
 
         for (jarFile in classpathEntries) {
             if (!jarFile.isFile || jarFile == bridgeJar) continue
             val name = jarFile.name
-            val patchesForJar: Map<String, ByteArray> = when {
-                name == "lwjgl.jar" -> overrideEntries.filterKeys { it.startsWith("org/lwjgl/system/") }
-                name.startsWith("lwjgl-3.") || name.startsWith("lwjgl-opengl") ->
-                    overrideEntries.filterKeys { it.startsWith("org/lwjgl/opengl/") }
-                name.startsWith("oshi-core") -> overrideEntries.filterKeys { it.startsWith("oshi/") }
-                name.startsWith("text2speech") && !name.startsWith("text2speech-1.") ->
-                    overrideEntries.filterKeys { it.startsWith("com/mojang/text2speech/") }
-                name.startsWith("authlib") && !name.startsWith("authlib-1.") ->
-                    overrideEntries.filterKeys { it.startsWith("com/mojang/authlib/") }
-                else -> emptyMap()
+            val patchesForJar: MutableMap<String, ByteArray> = linkedMapOf<String, ByteArray>().apply {
+                when {
+                    name == "lwjgl.jar" && !isLwjgl34 -> putAll(overrideEntries.filterKeys { it.startsWith("org/lwjgl/system/") })
+                    name.startsWith("lwjgl-3.4.") -> putAll(merged34Entries)
+                    name.startsWith("lwjgl-3.") -> putAll(merged33Entries)
+                    name.startsWith("lwjgl-glfw") -> putAll(glfwBridgeEntries)
+                    name.startsWith("lwjgl-opengl") -> putAll(openGl34Entries)
+                    name.startsWith("lwjgl-vulkan") -> putAll(vulkan34Entries)
+                    name.startsWith("lwjgl-sdl") -> putAll(sdlBridgeEntries)
+                    name.startsWith("oshi-core") -> putAll(overrideEntries.filterKeys { it.startsWith("oshi/") })
+                    name.startsWith("text2speech") && !isLegacyText2SpeechJar(name) ->
+                        putAll(overrideEntries.filterKeys { it.startsWith("com/mojang/text2speech/") })
+                    name.startsWith("authlib") && !name.startsWith("authlib-1.") ->
+                        putAll(overrideEntries.filterKeys { it.startsWith("com/mojang/authlib/") })
+                }
+            }
+            val removeEntries: Set<String> = if (name.startsWith("text2speech") && !isLegacyText2SpeechJar(name)) {
+                LEGACY_NARRATOR_INNER_CLASSES
+            } else {
+                emptySet()
+            }
+            val isOshiCore = name.startsWith("oshi-core")
+            if (patchesForJar.isEmpty() && !isOshiCore) continue
+
+            val markerFile = File(jarFile.parentFile, "${jarFile.name}.$PATCH_MARKER_SUFFIX")
+            val expectedMarkerValue = computePatchMarkerValue(jarFile)
+            if (markerFile.isFile && runCatching { markerFile.readText().trim() == expectedMarkerValue }.getOrDefault(false)) {
+                continue
+            }
+
+            if (isOshiCore) {
+                addOshiWarningDowngradePatches(jarFile, patchesForJar)
             }
             if (patchesForJar.isEmpty()) continue
 
-            val markerFile = File(jarFile.parentFile, "${jarFile.name}.$PATCH_MARKER_SUFFIX")
-            if (markerFile.isFile) continue
-
             runCatching {
-                val tempJar = File(jarFile.parentFile, "${jarFile.name}.patching")
-                ZipFile(jarFile).use { srcZip ->
-                    ZipOutputStream(FileOutputStream(tempJar)).use { zos ->
-                        val writtenNames = HashSet<String>()
-                        for ((entryName, bytes) in patchesForJar) {
-                            zos.putNextEntry(ZipEntry(entryName))
-                            zos.write(bytes)
-                            zos.closeEntry()
-                            writtenNames.add(entryName)
-                        }
-                        val entries = srcZip.entries()
-                        while (entries.hasMoreElements()) {
-                            val entry = entries.nextElement()
-                            val entryName = entry.name
-                            if (writtenNames.contains(entryName)) continue
-                            if (entryName.startsWith("META-INF/") && (
-                                    entryName.endsWith(".SF") ||
-                                        entryName.endsWith(".RSA") ||
-                                        entryName.endsWith(".DSA") ||
-                                        entryName.endsWith(".EC")
-                                )
-                            ) {
-                                continue
-                            }
-                            writtenNames.add(entryName)
-                            val newEntry = ZipEntry(entryName)
-                            zos.putNextEntry(newEntry)
-                            if (!entry.isDirectory) {
-                                srcZip.getInputStream(entry).use { input ->
-                                    input.copyTo(zos, bufferSize = 16 * 1024)
-                                }
-                            }
-                            zos.closeEntry()
-                        }
-                    }
-                }
-                jarFile.setWritable(true, true)
-                if (jarFile.delete() && tempJar.renameTo(jarFile)) {
-                    markerFile.writeText("1")
-                } else {
-                    tempJar.copyTo(jarFile, overwrite = true)
-                    tempJar.delete()
-                    markerFile.writeText("1")
+                if (rewriteJarEntries(jarFile, patchesForJar, removeEntries)) {
+                    clearPatchMarkers(jarFile)
+                    markerFile.writeText(computePatchMarkerValue(jarFile))
                 }
             }
         }
     }
 
+    private fun rewriteJarEntries(
+        jarFile: File,
+        patchesForJar: Map<String, ByteArray>,
+        removeEntries: Set<String> = emptySet()
+    ): Boolean {
+        val tempJar = File(jarFile.parentFile, "${jarFile.name}.patching")
+        ZipFile(jarFile).use { srcZip ->
+            ZipOutputStream(FileOutputStream(tempJar)).use { zos ->
+                val writtenNames = HashSet<String>()
+                for ((entryName, bytes) in patchesForJar) {
+                    zos.putNextEntry(ZipEntry(entryName))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                    writtenNames.add(entryName)
+                }
+                val entries = srcZip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val entryName = entry.name
+                    if (writtenNames.contains(entryName) || removeEntries.contains(entryName)) continue
+                    if (entryName.startsWith("META-INF/") && (
+                            entryName.endsWith(".SF") ||
+                                entryName.endsWith(".RSA") ||
+                                entryName.endsWith(".DSA") ||
+                                entryName.endsWith(".EC")
+                        )
+                    ) {
+                        continue
+                    }
+                    writtenNames.add(entryName)
+                    val newEntry = ZipEntry(entryName)
+                    zos.putNextEntry(newEntry)
+                    if (!entry.isDirectory) {
+                        srcZip.getInputStream(entry).use { input ->
+                            input.copyTo(zos, bufferSize = 16 * 1024)
+                        }
+                    }
+                    zos.closeEntry()
+                }
+            }
+        }
+        jarFile.setWritable(true, true)
+        return if (jarFile.delete() && tempJar.renameTo(jarFile)) {
+            true
+        } else {
+            tempJar.copyTo(jarFile, overwrite = true)
+            tempJar.delete()
+            true
+        }
+    }
+
     /**
-     * Checks if a legacy jar (such as authlib-1.x or text2speech-1.x) was corrupted by an older
+     * Checks if a legacy jar (such as authlib-1.x or text2speech <= 1.11.x) was corrupted by an older
      * version of the launcher (e.g. patched with Java 17 bytecode or marked with a patch marker).
      * If corrupted, restores the authentic Mojang Java 8 jar / classes from `00-domrei-glfw-bridge.jar`.
      */
@@ -906,7 +1177,7 @@ class DomreiGameEngine(
                     if (!jarFile.isFile || jarFile == bridgeJar) continue
                     val name = jarFile.name
                     val isLegacyAuthlib = name.startsWith("authlib-1.")
-                    val isLegacyText2Speech = name.startsWith("text2speech-1.")
+                    val isLegacyText2Speech = isLegacyText2SpeechJar(name)
                     if (!isLegacyAuthlib && !isLegacyText2Speech) continue
 
                     val isCorrupted = isLegacyJarCorrupted(jarFile, maxAllowedMajorVersion = 52)
@@ -1032,6 +1303,20 @@ class DomreiGameEngine(
         }.getOrDefault(false)
     }
 
+    private fun computePatchMarkerValue(jarFile: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-1")
+        jarFile.inputStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        val sha1 = digest.digest().joinToString("") { "%02x".format(it) }
+        return "$PATCH_MARKER_SUFFIX:$sha1"
+    }
+
     private fun clearPatchMarkers(jarFile: File) {
         val parent = jarFile.parentFile ?: return
         parent.listFiles { _, name ->
@@ -1039,8 +1324,254 @@ class DomreiGameEngine(
         }?.forEach { it.delete() }
     }
 
+    private fun addOshiWarningDowngradePatches(jarFile: File, targetPatches: MutableMap<String, ByteArray>) {
+        runCatching {
+            ZipFile(jarFile).use { zip ->
+                val targets = listOf(
+                    "oshi/util/FileUtil.class" to "File not found or not readable",
+                    "oshi/software/os/linux/LinuxOperatingSystem.class" to "Did not find udev"
+                )
+                for ((entryName, msgSubstring) in targets) {
+                    val entry = zip.getEntry(entryName) ?: continue
+                    val orig = zip.getInputStream(entry).use { it.readBytes() }
+                    val patched = downgradeOshiLoggerWarnToDebug(orig, msgSubstring)
+                    if (patched != null) {
+                        targetPatches[entryName] = patched
+                    }
+                }
+            }
+        }
+    }
+
     companion object {
         private const val MAX_LOG_LINES = 250
-        private const val PATCH_MARKER_SUFFIX = "domrei_patch_v3"
+        private const val PATCH_MARKER_SUFFIX = "domrei_patch_v12"
+
+        private val LEGACY_TEXT2SPEECH_PATTERN = Regex("""^text2speech-1\.(\d+)\b.*""")
+        private val LEGACY_NARRATOR_INNER_CLASSES = setOf(
+            "com/mojang/text2speech/NarratorLinux$1.class",
+            "com/mojang/text2speech/NarratorLinux\$FliteLibrary.class",
+            "com/mojang/text2speech/NarratorLinux\$FliteLibrary\$CmuUsKal16.class",
+            "com/mojang/text2speech/NarratorLinux\$NarratorThread.class"
+        )
+
+        /**
+         * Pre-1.12 Mojang `text2speech` versions (`1.10.3`, `1.11.3`) ship Java 8 bytecode and desktop Flite JNI.
+         * Versions `1.12+` (such as `1.18.11` and `1.19.12`) use modern Java 17/21+ bytecode and must never
+         * be downgraded or restored with legacy Flite classes.
+         */
+        internal fun isLegacyText2SpeechJar(fileName: String): Boolean {
+            val match = LEGACY_TEXT2SPEECH_PATTERN.matchEntire(fileName) ?: return false
+            val minor = match.groupValues[1].toIntOrNull() ?: return false
+            return minor <= 11
+        }
+
+        /**
+         * Rewrites `Logger.warn(...)` interface calls preceded by [messageSubstring] literal loads to
+         * `Logger.debug(...)` with the matching descriptor in an OSHI class file without altering
+         * constant pool layout, line tables, or method signatures across OSHI versions.
+         * Returns the modified class bytes, or null if no changes were needed.
+         */
+        internal fun downgradeOshiLoggerWarnToDebug(classBytes: ByteArray, messageSubstring: String): ByteArray? {
+            if (classBytes.size < 16 ||
+                classBytes[0] != 0xCA.toByte() ||
+                classBytes[1] != 0xFE.toByte() ||
+                classBytes[2] != 0xBA.toByte() ||
+                classBytes[3] != 0xBE.toByte()
+            ) {
+                return null
+            }
+
+            fun u1(pos: Int): Int = classBytes[pos].toInt() and 0xFF
+            fun u2(pos: Int): Int = ((classBytes[pos].toInt() and 0xFF) shl 8) or (classBytes[pos + 1].toInt() and 0xFF)
+            fun u4(pos: Int): Int =
+                ((classBytes[pos].toInt() and 0xFF) shl 24) or
+                    ((classBytes[pos + 1].toInt() and 0xFF) shl 16) or
+                    ((classBytes[pos + 2].toInt() and 0xFF) shl 8) or
+                    (classBytes[pos + 3].toInt() and 0xFF)
+
+            var pos = 8
+            val cpCount = u2(pos)
+            pos += 2
+            val utf8 = arrayOfNulls<String>(cpCount)
+            val classNameIdx = IntArray(cpCount)
+            val stringUtf8Idx = IntArray(cpCount)
+            val refClsIdx = IntArray(cpCount)
+            val refNatIdx = IntArray(cpCount)
+            val tags = IntArray(cpCount)
+
+            var idx = 1
+            while (idx < cpCount) {
+                if (pos >= classBytes.size) return null
+                val tag = u1(pos++)
+                tags[idx] = tag
+                when (tag) {
+                    1 -> { // CONSTANT_Utf8
+                        val len = u2(pos); pos += 2
+                        if (pos + len > classBytes.size) return null
+                        utf8[idx] = String(classBytes, pos, len, Charsets.UTF_8)
+                        pos += len
+                    }
+                    3, 4 -> pos += 4
+                    5, 6 -> {
+                        pos += 8
+                        idx++
+                    }
+                    7 -> {
+                        classNameIdx[idx] = u2(pos)
+                        pos += 2
+                    }
+                    8 -> {
+                        stringUtf8Idx[idx] = u2(pos)
+                        pos += 2
+                    }
+                    9, 10, 11, 12, 17, 18 -> {
+                        refClsIdx[idx] = u2(pos)
+                        refNatIdx[idx] = u2(pos + 2)
+                        pos += 4
+                    }
+                    15 -> pos += 3
+                    16, 19, 20 -> pos += 2
+                    else -> return null
+                }
+                idx++
+            }
+
+            val targetStringCpIndices = HashSet<Int>()
+            val warnByDesc = HashMap<String, Int>()
+            val debugByDesc = HashMap<String, Int>()
+            for (i in 1 until cpCount) {
+                when (tags[i]) {
+                    8 -> {
+                        val s = utf8[stringUtf8Idx[i]]
+                        if (s != null && s.contains(messageSubstring)) {
+                            targetStringCpIndices.add(i)
+                        }
+                    }
+                    11 -> { // CONSTANT_InterfaceMethodref
+                        val clsName = utf8[classNameIdx[refClsIdx[i]]]
+                        if (clsName == "org/slf4j/Logger") {
+                            val nat = refNatIdx[i]
+                            val mName = utf8[refClsIdx[nat]]
+                            val mDesc = utf8[refNatIdx[nat]]
+                            if (mName == "warn" && mDesc != null) warnByDesc[mDesc] = i
+                            if (mName == "debug" && mDesc != null) debugByDesc[mDesc] = i
+                        }
+                    }
+                }
+            }
+
+            val warnToDebugCp = HashMap<Int, Int>()
+            for ((desc, warnIdx) in warnByDesc) {
+                val debugIdx = debugByDesc[desc] ?: continue
+                warnToDebugCp[warnIdx] = debugIdx
+            }
+            if (targetStringCpIndices.isEmpty() || warnToDebugCp.isEmpty()) return null
+
+            // Skip access_flags, this_class, super_class, interfaces, fields
+            if (pos + 8 > classBytes.size) return null
+            pos += 6 // access_flags + this_class + super_class
+            val ifCount = u2(pos); pos += 2 + ifCount * 2
+            if (pos + 2 > classBytes.size) return null
+            val fieldsCount = u2(pos); pos += 2
+            for (f in 0 until fieldsCount) {
+                if (pos + 8 > classBytes.size) return null
+                pos += 6
+                val attrCount = u2(pos); pos += 2
+                for (a in 0 until attrCount) {
+                    val attrLen = u4(pos + 2)
+                    pos += 6 + attrLen
+                }
+            }
+            if (pos + 2 > classBytes.size) return null
+            val methodsCount = u2(pos); pos += 2
+
+            val out = classBytes.copyOf()
+            var changed = false
+
+            fun stepInstructionLength(codeStart: Int, codeEnd: Int, pc: Int): Int {
+                val op = u1(pc)
+                return when (op) {
+                    in 0x00..0x0f, in 0x1a..0x35, in 0x3b..0x83, in 0x85..0x98,
+                    in 0xac..0xb1, 0xbe, 0xbf, 0xc2, 0xc3 -> 1
+                    0x10, 0x12, in 0x15..0x19, in 0x36..0x3a, 0xa9, 0xbc -> 2
+                    0x11, 0x13, 0x14, 0x84, in 0x99..0xa8, in 0xb2..0xb8,
+                    0xbb, 0xbd, 0xc0, 0xc1, 0xc6, 0xc7 -> 3
+                    0xc5 -> 4
+                    0xb9, 0xba, 0xc8, 0xc9 -> 5
+                    0xaa -> { // tableswitch
+                        val rel = pc - codeStart
+                        val pad = (4 - ((rel + 1) and 3)) and 3
+                        val base = pc + 1 + pad
+                        if (base + 12 > codeEnd) return codeEnd - pc
+                        val low = u4(base + 4)
+                        val high = u4(base + 8)
+                        val count = if (high >= low) high - low + 1 else 0
+                        1 + pad + 12 + count * 4
+                    }
+                    0xab -> { // lookupswitch
+                        val rel = pc - codeStart
+                        val pad = (4 - ((rel + 1) and 3)) and 3
+                        val base = pc + 1 + pad
+                        if (base + 8 > codeEnd) return codeEnd - pc
+                        val npairs = u4(base + 4)
+                        1 + pad + 8 + npairs * 8
+                    }
+                    0xc4 -> { // wide
+                        if (pc + 1 >= codeEnd) 1 else if (u1(pc + 1) == 0x84) 6 else 4
+                    }
+                    else -> 1
+                }.coerceAtLeast(1)
+            }
+
+            for (m in 0 until methodsCount) {
+                if (pos + 8 > classBytes.size) break
+                pos += 6
+                val attrCount = u2(pos); pos += 2
+                for (a in 0 until attrCount) {
+                    val attrName = utf8[u2(pos)]
+                    val attrLen = u4(pos + 2)
+                    val attrStart = pos + 6
+                    if (attrName == "Code" && attrStart + 8 <= classBytes.size) {
+                        val codeLen = u4(attrStart + 4)
+                        val codeStart = attrStart + 8
+                        val codeEnd = (codeStart + codeLen).coerceAtMost(classBytes.size)
+                        var pc = codeStart
+                        var recentTargetStringAge = 99
+                        while (pc < codeEnd) {
+                            val op = u1(pc)
+                            val insnLen = stepInstructionLength(codeStart, codeEnd, pc)
+                            if (op == 0x12 && pc + 1 < codeEnd) { // ldc
+                                if (targetStringCpIndices.contains(u1(pc + 1))) {
+                                    recentTargetStringAge = 0
+                                } else {
+                                    recentTargetStringAge++
+                                }
+                            } else if (op == 0x13 && pc + 2 < codeEnd) { // ldc_w
+                                if (targetStringCpIndices.contains(u2(pc + 1))) {
+                                    recentTargetStringAge = 0
+                                } else {
+                                    recentTargetStringAge++
+                                }
+                            } else if (op == 0xb9 && pc + 4 < codeEnd) { // invokeinterface
+                                val methodCp = u2(pc + 1)
+                                val debugCp = warnToDebugCp[methodCp]
+                                if (debugCp != null && recentTargetStringAge <= 4) {
+                                    out[pc + 1] = ((debugCp ushr 8) and 0xFF).toByte()
+                                    out[pc + 2] = (debugCp and 0xFF).toByte()
+                                    changed = true
+                                }
+                                recentTargetStringAge = 99
+                            } else {
+                                recentTargetStringAge++
+                            }
+                            pc += insnLen
+                        }
+                    }
+                    pos = attrStart + attrLen
+                }
+            }
+            return if (changed) out else null
+        }
     }
 }

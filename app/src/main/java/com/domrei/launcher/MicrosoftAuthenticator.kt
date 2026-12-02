@@ -7,6 +7,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -19,6 +21,13 @@ import java.nio.charset.StandardCharsets
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 
+data class MinecraftCape(
+    val id: String,
+    val alias: String,
+    val url: String,
+    val active: Boolean = false,
+)
+
 data class MicrosoftAuthResult(
     val username: String,
     val uuid: String,
@@ -28,6 +37,7 @@ data class MicrosoftAuthResult(
     val capeUrl: String? = null,
     val isSlim: Boolean = false,
     val doesOwnGame: Boolean = true,
+    val capes: List<MinecraftCape> = emptyList(),
 )
 
 data class MinecraftProfileData(
@@ -36,7 +46,10 @@ data class MinecraftProfileData(
     val skinUrl: String? = null,
     val capeUrl: String? = null,
     val isSlim: Boolean = false,
+    val capes: List<MinecraftCape> = emptyList(),
 )
+
+class MojangUnauthorizedException(message: String) : IllegalStateException(message)
 
 /**
  * Handles official Microsoft OAuth2 & Xbox Live authentication for Minecraft Java Edition,
@@ -59,15 +72,19 @@ object MicrosoftAuthenticator {
     private const val XSTS_AUTH_URL = "https://xsts.auth.xboxlive.com/xsts/authorize"
     private const val MC_LOGIN_URL = "https://api.minecraftservices.com/authentication/login_with_xbox"
     private const val MC_PROFILE_URL = "https://api.minecraftservices.com/minecraft/profile"
+    private const val MC_SKINS_URL = "https://api.minecraftservices.com/minecraft/profile/skins"
+    private const val MC_CAPES_ACTIVE_URL = "https://api.minecraftservices.com/minecraft/profile/capes/active"
     private const val MC_STORE_URL = "https://api.minecraftservices.com/entitlements/mcstore"
 
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 15_000
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 20_000
     private const val USER_AGENT = "DomreiLauncher/1.0 (Android; MicrosoftAuth)"
 
+    private class RetryableHttpException(message: String) : IOException(message)
+
     /**
-     * Creates an optimized HTTP connection configured with keep-alive, reasonable timeouts,
-     * compression headers, and identification.
+     * Opens an HTTP connection with generous timeouts and fresh connection handling to avoid
+     * Android stale keep-alive socket EOF errors on Microsoft/Mojang endpoints.
      */
     private fun openConnection(url: String): HttpURLConnection {
         return (URL(url).openConnection() as HttpURLConnection).apply {
@@ -75,16 +92,16 @@ object MicrosoftAuthenticator {
             readTimeout = READ_TIMEOUT_MS
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", USER_AGENT)
-            setRequestProperty("Connection", "keep-alive")
-            setRequestProperty("Accept-Encoding", "gzip, deflate")
+            setRequestProperty("Connection", "close")
+            setRequestProperty("Accept-Encoding", "gzip")
             useCaches = false
         }
     }
 
     /**
-     * Retries an idempotent network call on transient IO / socket timeouts.
+     * Retries transient network IO or rate-limit/5xx server errors with short linear backoff.
      */
-    private inline fun <T> retryOnNetworkError(maxRetries: Int = 1, block: () -> T): T {
+    private inline fun <T> retryOnNetworkError(maxRetries: Int = 2, block: () -> T): T {
         var lastEx: IOException? = null
         for (attempt in 0..maxRetries) {
             try {
@@ -92,7 +109,7 @@ object MicrosoftAuthenticator {
             } catch (e: IOException) {
                 lastEx = e
                 if (attempt < maxRetries) {
-                    Thread.sleep(300)
+                    Thread.sleep(350L * (attempt + 1))
                 }
             }
         }
@@ -162,6 +179,7 @@ object MicrosoftAuthenticator {
                 capeUrl = profile.capeUrl,
                 isSlim = profile.isSlim,
                 doesOwnGame = true,
+                capes = profile.capes,
             )
         }
     }
@@ -201,6 +219,7 @@ object MicrosoftAuthenticator {
                 capeUrl = profile.capeUrl,
                 isSlim = profile.isSlim,
                 doesOwnGame = true,
+                capes = profile.capes,
             )
         }
     }
@@ -403,75 +422,305 @@ object MicrosoftAuthenticator {
         }
     }
 
-    private suspend fun fetchMinecraftProfile(mcToken: String): MinecraftProfileData = retryOnNetworkError {
-        val conn = openConnection(MC_PROFILE_URL).apply {
-            requestMethod = "GET"
-            setRequestProperty("Authorization", "Bearer $mcToken")
-        }
+    /**
+     * Fetches the player's official Minecraft profile, active skin/variant, and all owned capes
+     * using `GET https://api.minecraftservices.com/minecraft/profile`.
+     */
+    suspend fun getMinecraftProfile(mcToken: String): Result<MinecraftProfileData> = withContext(Dispatchers.IO) {
+        runCatching { fetchMinecraftProfile(mcToken) }
+    }
 
+    /**
+     * Uploads a skin PNG and model variant (`classic` or `slim`) to the official Mojang API:
+     * `POST https://api.minecraftservices.com/minecraft/profile/skins` (`multipart/form-data`).
+     */
+    suspend fun uploadSkin(
+        mcToken: String,
+        pngBytes: ByteArray,
+        slim: Boolean,
+    ): Result<MinecraftProfileData> = withContext(Dispatchers.IO) {
+        runCatching {
+            val boundary = "DomreiSkinBoundary${System.currentTimeMillis()}"
+            val variant = if (slim) "slim" else "classic"
+            val bodyBytes = buildSkinUploadMultipartBody(boundary, variant, pngBytes)
+            val response = retryOnNetworkError {
+                val conn = openConnection(MC_SKINS_URL).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Authorization", "Bearer $mcToken")
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setRequestProperty("Accept", "application/json")
+                    setFixedLengthStreamingMode(bodyBytes.size)
+                    doInput = true
+                    doOutput = true
+                }
+                try {
+                    conn.outputStream.use { it.write(bodyBytes) }
+                    readMojangResponseOrThrow(conn, "Failed to upload skin")
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            parseMinecraftProfileJson(response)
+        }
+    }
+
+    /**
+     * Switches the active skin model variant (`classic` or `slim`) on Mojang's servers using
+     * the player's current official texture URL via `POST https://api.minecraftservices.com/minecraft/profile/skins`.
+     */
+    suspend fun setSkinVariantByUrl(
+        mcToken: String,
+        skinUrl: String,
+        slim: Boolean,
+    ): Result<MinecraftProfileData> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("variant", if (slim) "slim" else "classic")
+                .put("url", skinUrl)
+                .toString()
+            val response = executeMojangJsonRequest(
+                url = MC_SKINS_URL,
+                method = "POST",
+                mcToken = mcToken,
+                jsonBody = payload,
+                failurePrefix = "Failed to update skin model",
+            )
+            parseMinecraftProfileJson(response)
+        }
+    }
+
+    /**
+     * Equips an owned cape (`PUT https://api.minecraftservices.com/minecraft/profile/capes/active`).
+     */
+    suspend fun setActiveCape(
+        mcToken: String,
+        capeId: String,
+    ): Result<MinecraftProfileData?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("capeId", capeId)
+                .toString()
+            val response = executeMojangJsonRequest(
+                url = MC_CAPES_ACTIVE_URL,
+                method = "PUT",
+                mcToken = mcToken,
+                jsonBody = payload,
+                failurePrefix = "Failed to equip cape",
+            )
+            response.takeIf { it.isNotBlank() }?.let(::parseMinecraftProfileJson)
+        }
+    }
+
+    /**
+     * Hides / unequips any active cape (`DELETE https://api.minecraftservices.com/minecraft/profile/capes/active`).
+     */
+    suspend fun hideActiveCape(
+        mcToken: String,
+    ): Result<MinecraftProfileData?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val response = executeMojangJsonRequest(
+                url = MC_CAPES_ACTIVE_URL,
+                method = "DELETE",
+                mcToken = mcToken,
+                jsonBody = null,
+                failurePrefix = "Failed to remove cape",
+            )
+            response.takeIf { it.isNotBlank() }?.let(::parseMinecraftProfileJson)
+        }
+    }
+
+    private fun executeMojangJsonRequest(
+        url: String,
+        method: String,
+        mcToken: String,
+        jsonBody: String?,
+        failurePrefix: String,
+    ): String {
+        val bodyBytes = jsonBody?.toByteArray(StandardCharsets.UTF_8)
+        return retryOnNetworkError {
+            val conn = openConnection(url).apply {
+                requestMethod = method
+                setRequestProperty("Authorization", "Bearer $mcToken")
+                setRequestProperty("Accept", "application/json")
+                doInput = true
+                if (bodyBytes != null) {
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setFixedLengthStreamingMode(bodyBytes.size)
+                    doOutput = true
+                }
+            }
+            try {
+                if (bodyBytes != null) {
+                    conn.outputStream.use { it.write(bodyBytes) }
+                }
+                readMojangResponseOrThrow(conn, failurePrefix)
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    private fun readMojangResponseOrThrow(conn: HttpURLConnection, failurePrefix: String): String {
         val status = conn.responseCode
         if (status in 200..299) {
-            val response = readStream(conn)
-            val json = JSONObject(response)
-            val name = json.getString("name")
-            val rawId = json.getString("id")
-            val uuid = formatUuidWithDashes(rawId)
+            return readStream(conn)
+        }
+        val errorBody = readStream(conn, error = true)
+        val detail = extractMojangErrorMessage(errorBody)
+        if (status == HttpURLConnection.HTTP_UNAUTHORIZED) {
+            throw MojangUnauthorizedException(detail ?: "Minecraft session expired (HTTP $status)")
+        }
+        if (status == 429 || status >= 500) {
+            throw RetryableHttpException(detail ?: "$failurePrefix (HTTP $status)")
+        }
+        throw IllegalStateException(detail ?: "$failurePrefix (HTTP $status)")
+    }
 
-            var skinUrl: String? = null
-            var isSlim = false
-            val skinsArray = json.optJSONArray("skins")
-            if (skinsArray != null && skinsArray.length() > 0) {
-                for (i in 0 until skinsArray.length()) {
-                    val item = skinsArray.getJSONObject(i)
-                    val state = item.optString("state", "")
-                    if (state.equals("ACTIVE", ignoreCase = true) || skinUrl == null) {
-                        skinUrl = item.optString("url").takeIf { it.isNotEmpty() }?.replace("http://", "https://")
-                        val variant = item.optString("variant", "CLASSIC")
-                        isSlim = variant.equals("SLIM", ignoreCase = true)
-                        if (state.equals("ACTIVE", ignoreCase = true)) break
-                    }
+    internal fun buildSkinUploadMultipartBody(
+        boundary: String,
+        variant: String,
+        pngBytes: ByteArray,
+    ): ByteArray {
+        val crlf = "\r\n".toByteArray(StandardCharsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write("Content-Disposition: form-data; name=\"variant\"\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write("Content-Type: text/plain; charset=UTF-8\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write(variant.toByteArray(StandardCharsets.UTF_8))
+        out.write(crlf)
+        out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write("Content-Disposition: form-data; name=\"file\"; filename=\"skin.png\"\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write("Content-Type: image/png\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write(pngBytes)
+        out.write(crlf)
+        out.write("--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
+        return out.toByteArray()
+    }
+
+    internal fun extractMojangErrorMessage(errorBody: String): String? {
+        if (errorBody.isBlank()) return null
+        val json = runCatching { JSONObject(errorBody) }.getOrNull()
+        if (json == null) {
+            val trimmed = errorBody.trim()
+            return trimmed.takeUnless { it.startsWith("{") }
+        }
+        fun cleanField(key: String): String? {
+            if (!json.has(key) || json.isNull(key)) return null
+            val raw = json.optString(key, "").trim()
+            return raw.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        }
+        return cleanField("errorMessage")
+            ?: cleanField("message")
+            ?: cleanField("developerMessage")
+            ?: cleanField("error")
+            ?: cleanField("errorType")
+    }
+
+    internal fun parseMinecraftProfileJson(response: String): MinecraftProfileData {
+        val json = JSONObject(response)
+        val name = json.getString("name")
+        val rawId = json.getString("id")
+        val uuid = formatUuidWithDashes(rawId)
+
+        var skinUrl: String? = null
+        var isSlim = false
+        val skinsArray = json.optJSONArray("skins")
+        if (skinsArray != null && skinsArray.length() > 0) {
+            for (i in 0 until skinsArray.length()) {
+                val item = skinsArray.getJSONObject(i)
+                val state = item.optString("state", "")
+                if (state.equals("ACTIVE", ignoreCase = true) || skinUrl == null) {
+                    skinUrl = item.optString("url").takeIf { it.isNotEmpty() }?.replace("http://", "https://")
+                    val variant = item.optString("variant", "CLASSIC")
+                    isSlim = variant.equals("SLIM", ignoreCase = true)
+                    if (state.equals("ACTIVE", ignoreCase = true)) break
                 }
             }
+        }
 
-            var capeUrl: String? = null
+        var capeUrl: String? = null
+        val capes = buildList {
             val capesArray = json.optJSONArray("capes")
-            if (capesArray != null && capesArray.length() > 0) {
+            if (capesArray != null) {
                 for (i in 0 until capesArray.length()) {
                     val item = capesArray.getJSONObject(i)
-                    val state = item.optString("state", "")
-                    if (state.equals("ACTIVE", ignoreCase = true)) {
-                        capeUrl = item.optString("url").takeIf { it.isNotEmpty() }?.replace("http://", "https://")
-                        break
+                    val id = item.optString("id").trim()
+                    val url = item.optString("url").trim().replace("http://", "https://")
+                    val isActive = item.optString("state", "").equals("ACTIVE", ignoreCase = true)
+                    if (isActive && url.isNotEmpty()) {
+                        capeUrl = url
+                    }
+                    if (id.isNotEmpty() && url.isNotEmpty()) {
+                        add(
+                            MinecraftCape(
+                                id = id,
+                                alias = item.optString("alias").trim().ifEmpty { "Cape ${i + 1}" },
+                                url = url,
+                                active = isActive,
+                            ),
+                        )
                     }
                 }
             }
-
-            if (skinUrl == null) {
-                val fallbackProfile = runCatching {
-                    com.domrei.skinview.MojangSkinApi.fetchByUuid(uuid).getOrNull()
-                }.getOrNull()
-                if (fallbackProfile != null) {
-                    skinUrl = fallbackProfile.skinUrl
-                    isSlim = fallbackProfile.isSlim
-                    if (capeUrl == null) {
-                        capeUrl = fallbackProfile.capeUrl
-                    }
-                }
-            }
-
-            MinecraftProfileData(
-                username = name,
-                uuid = uuid,
-                skinUrl = skinUrl,
-                capeUrl = capeUrl,
-                isSlim = isSlim,
-            )
-        } else if (status == 404) {
-            throw IllegalStateException("This Microsoft account does not own Minecraft Java Edition.")
-        } else {
-            val error = readStream(conn, error = true)
-            throw IllegalStateException("Failed to load Minecraft profile ($status): $error")
         }
+
+        return MinecraftProfileData(
+            username = name,
+            uuid = uuid,
+            skinUrl = skinUrl,
+            capeUrl = capeUrl,
+            isSlim = isSlim,
+            capes = capes,
+        )
+    }
+
+    private suspend fun fetchMinecraftProfile(mcToken: String): MinecraftProfileData {
+        val (status, body) = retryOnNetworkError {
+            val conn = openConnection(MC_PROFILE_URL).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $mcToken")
+            }
+            try {
+                val code = conn.responseCode
+                val text = readStream(conn, error = code !in 200..299)
+                if (code == 429 || code >= 500) {
+                    val detail = extractMojangErrorMessage(text)
+                    throw RetryableHttpException(detail ?: "Mojang profile server error ($code)")
+                }
+                code to text
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        if (status !in 200..299) {
+            if (status == HttpURLConnection.HTTP_NOT_FOUND) {
+                throw IllegalStateException("This Microsoft account does not own Minecraft Java Edition.")
+            }
+            val detail = extractMojangErrorMessage(body)
+            if (status == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                throw MojangUnauthorizedException(detail ?: "Minecraft session expired ($status)")
+            }
+            throw IllegalStateException(
+                if (detail != null) "Failed to load Minecraft profile (HTTP $status): $detail"
+                else "Failed to load Minecraft profile (HTTP $status)",
+            )
+        }
+
+        var parsed = parseMinecraftProfileJson(body)
+        if (parsed.skinUrl == null) {
+            val fallbackProfile = runCatching {
+                com.domrei.skinview.MojangSkinApi.fetchByUuid(parsed.uuid).getOrNull()
+            }.getOrNull()
+            if (fallbackProfile != null) {
+                parsed = parsed.copy(
+                    skinUrl = fallbackProfile.skinUrl,
+                    isSlim = fallbackProfile.isSlim,
+                    capeUrl = parsed.capeUrl ?: fallbackProfile.capeUrl,
+                )
+            }
+        }
+        return parsed
     }
 
     private fun formatUuidWithDashes(id: String): String {
@@ -492,15 +741,22 @@ object MicrosoftAuthenticator {
     }
 
     private fun readStream(conn: HttpURLConnection, error: Boolean = false): String {
-        val stream = if (error) conn.errorStream else conn.inputStream
-        if (stream == null) return ""
+        val stream = (if (error) conn.errorStream else runCatching { conn.inputStream }.getOrNull()) ?: return ""
+        val rawBytes = stream.use { it.readBytes() }
+        if (rawBytes.isEmpty()) return ""
         val encoding = conn.contentEncoding
-        val effectiveStream = when {
-            encoding.equals("gzip", ignoreCase = true) -> GZIPInputStream(stream)
-            encoding.equals("deflate", ignoreCase = true) -> InflaterInputStream(stream)
-            else -> stream
+        val decodedBytes = when {
+            encoding.equals("gzip", ignoreCase = true) &&
+                rawBytes.size >= 2 &&
+                rawBytes[0] == 0x1f.toByte() &&
+                rawBytes[1] == 0x8b.toByte() ->
+                GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+            encoding.equals("deflate", ignoreCase = true) ->
+                runCatching { InflaterInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() } }
+                    .getOrDefault(rawBytes)
+            else -> rawBytes
         }
-        return BufferedReader(InputStreamReader(effectiveStream, StandardCharsets.UTF_8), 8192).use { it.readText() }
+        return String(decodedBytes, StandardCharsets.UTF_8)
     }
 
     private fun readStream(stream: InputStream?): String {

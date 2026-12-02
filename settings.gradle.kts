@@ -24,3 +24,4 @@ rootProject.name = "Domrei-Launcher"
 include(":app")
 include(":skinview")
 include(":game-engine")
+include(":Domrei-UI-Components")

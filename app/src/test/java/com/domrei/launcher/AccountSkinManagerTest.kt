@@ -2,6 +2,7 @@ package com.domrei.launcher
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,5 +58,18 @@ class AccountSkinManagerTest {
         assertTrue(candidates.contains("069a79f4-44e9-4726-a5be-fca90e38aaf5"))
         assertTrue(candidates.contains("069a79f444e94726a5befca90e38aaf5"))
         assertTrue(candidates.contains("account-id-123"))
+    }
+
+    @Test
+    fun testCacheLookupsAreSafeWhenEmpty() {
+        val offline = LauncherAccount(
+            id = "offline-cache-test",
+            username = "Steve",
+            typeRes = R.string.account_type_offline,
+        )
+        assertNull(AccountSkinManager.getCachedSkin(offline))
+        assertNull(AccountSkinManager.getCachedCape(offline))
+        assertNull(AccountSkinManager.getCachedSkinHead(offline))
+        assertNull(AccountSkinManager.getCachedNoAccountSkin())
     }
 }

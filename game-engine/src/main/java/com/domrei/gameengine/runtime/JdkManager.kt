@@ -8,15 +8,18 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.tukaani.xz.XZInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -31,25 +34,25 @@ enum class JavaRuntimeVersion(
     JRE_8(
         major = 8,
         dirName = "jre-8",
-        displayName = "OpenJDK 8",
+        displayName = "Internal 8",
         supportedMinecraftRange = "Minecraft ≤ 1.16.5"
     ),
     JRE_17(
         major = 17,
         dirName = "jre-17",
-        displayName = "OpenJDK 17",
+        displayName = "Internal 17",
         supportedMinecraftRange = "Minecraft 1.17 – 1.20.4"
     ),
     JRE_21(
         major = 21,
         dirName = "jre-21",
-        displayName = "OpenJDK 21",
+        displayName = "Internal 21",
         supportedMinecraftRange = "Minecraft 1.20.5 – 1.21.x"
     ),
     JRE_25(
         major = 25,
         dirName = "jre-25",
-        displayName = "OpenJDK 25",
+        displayName = "Internal 25",
         supportedMinecraftRange = "Minecraft 26.x+"
     );
 
@@ -61,6 +64,11 @@ enum class JavaRuntimeVersion(
                 major >= 16 -> JRE_17
                 else -> JRE_8
             }
+        }
+
+        fun fromDirName(dirName: String?): JavaRuntimeVersion? {
+            val normalized = dirName?.trim() ?: return null
+            return entries.firstOrNull { it.dirName.equals(normalized, ignoreCase = true) }
         }
     }
 }
@@ -119,7 +127,10 @@ enum class RuntimeAbi(
 data class RuntimeDownloadProgress(
     val runtimeVersion: JavaRuntimeVersion,
     val stage: String,
-    val progressFraction: Float
+    val progressFraction: Float,
+    val downloadedMb: Float = 0f,
+    val totalMb: Float = 0f,
+    val speedMbPerSec: Float = 0f,
 )
 
 data class InstalledJavaRuntime(
@@ -297,12 +308,15 @@ class JdkManager(
             downloadFileWithProgress(
                 url = buildUniversalArchiveUrl(version),
                 targetFile = universalArchive
-            ) { fraction ->
+            ) { fraction, downloadedMb, totalMb, speedMbPerSec ->
                 onProgress(
                     RuntimeDownloadProgress(
                         runtimeVersion = version,
                         stage = "Downloading ${version.displayName} universal (${(fraction * 100).toInt()}%)",
-                        progressFraction = 0.03f + fraction * 0.42f
+                        progressFraction = 0.03f + fraction * 0.42f,
+                        downloadedMb = downloadedMb,
+                        totalMb = totalMb,
+                        speedMbPerSec = speedMbPerSec
                     )
                 )
             }
@@ -319,12 +333,15 @@ class JdkManager(
             downloadFileWithProgress(
                 url = buildBinArchiveUrl(version, abi),
                 targetFile = binArchive
-            ) { fraction ->
+            ) { fraction, downloadedMb, totalMb, speedMbPerSec ->
                 onProgress(
                     RuntimeDownloadProgress(
                         runtimeVersion = version,
                         stage = "Downloading ${version.displayName} ${abi.androidAbi} (${(fraction * 100).toInt()}%)",
-                        progressFraction = 0.45f + fraction * 0.25f
+                        progressFraction = 0.45f + fraction * 0.25f,
+                        downloadedMb = downloadedMb,
+                        totalMb = totalMb,
+                        speedMbPerSec = speedMbPerSec
                     )
                 )
             }
@@ -392,66 +409,181 @@ class JdkManager(
     }
 
     /**
-     * Extracts a `.tar.xz` archive into `destinationDir`, preserving symbolic links and permissions.
+     * Removes the downloaded OpenJDK runtime directory and cached archives for [version].
      */
-    fun extractTarXzArchive(archiveFile: File, destinationDir: File) {
-        destinationDir.mkdirs()
-        val canonicalDestPath = destinationDir.canonicalPath + File.separator
-        val pendingSymlinks = mutableListOf<Pair<File, String>>()
+    fun deleteRuntime(version: JavaRuntimeVersion): Boolean {
+        val storageDir = getRuntimeStorageDir(version)
+        val execDir = getRuntimeExecDir(version)
+        val cacheDir = File(externalRootDir, ".cache/${version.dirName}")
+        var deleted = true
+        listOf(storageDir, execDir, cacheDir).distinctBy { it.absolutePath }.forEach { dir ->
+            if (dir.exists()) {
+                DomreiJliRunner.restoreWritablePermissions(dir)
+                if (!dir.deleteRecursively() && dir.exists()) {
+                    deleted = false
+                }
+            }
+        }
+        return deleted
+    }
 
-        FileInputStream(archiveFile).use { fis ->
-            BufferedInputStream(fis, 64 * 1024).use { bis ->
-                XZInputStream(bis).use { xzis ->
-                    TarArchiveInputStream(xzis).use { tarIn ->
-                        var entry = tarIn.nextEntry
-                        val buffer = ByteArray(32 * 1024)
-                        while (entry != null) {
-                            val cleanName = entry.name.removePrefix("./").removePrefix("/")
-                            if (cleanName.isNotEmpty()) {
-                                val outFile = File(destinationDir, cleanName)
-                                val canonicalOutPath = outFile.canonicalPath
-                                if (!canonicalOutPath.startsWith(canonicalDestPath) &&
-                                    canonicalOutPath != destinationDir.canonicalPath
-                                ) {
-                                    throw IOException("Blocked zip-slip tar entry: ${entry.name}")
-                                }
+    private enum class RuntimeArchiveFormat {
+        TAR_XZ,
+        TAR_GZ,
+        TAR,
+        ZIP
+    }
 
-                                when {
-                                    entry.isDirectory -> {
-                                        outFile.mkdirs()
-                                    }
-                                    entry.isSymbolicLink -> {
-                                        pendingSymlinks += outFile to entry.linkName
-                                    }
-                                    else -> {
-                                        outFile.parentFile?.mkdirs()
-                                        if (outFile.exists()) {
-                                            outFile.setWritable(true, true)
-                                            outFile.delete()
-                                        }
-                                        FileOutputStream(outFile).use { fos ->
-                                            while (true) {
-                                                val read = tarIn.read(buffer)
-                                                if (read <= 0) break
-                                                fos.write(buffer, 0, read)
-                                            }
-                                        }
-                                        if ((entry.mode and 0b001_001_001) != 0 ||
-                                            cleanName.startsWith("bin/") ||
-                                            cleanName.endsWith(".so") ||
-                                            cleanName.endsWith("jexec") ||
-                                            cleanName.endsWith("jspawnhelper")
-                                        ) {
-                                            outFile.setExecutable(true, false)
-                                        }
-                                    }
-                                }
-                            }
-                            entry = tarIn.nextEntry
+    /**
+     * Imports a user-supplied OpenJDK archive (`.tar.xz`, `.txz`, `.tar.gz`, `.tgz`, `.tar`, or `.zip`),
+     * detects its Java major version from `release` metadata / layout, unpacks Pack200 jars if needed,
+     * and installs it into the corresponding managed runtime slot.
+     */
+    suspend fun importRuntimeArchive(
+        archiveFile: File,
+        archiveNameHint: String? = archiveFile.name,
+        abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi()
+    ): Result<InstalledJavaRuntime> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!archiveFile.isFile) {
+                throw IOException("Runtime archive does not exist: ${archiveFile.absolutePath}")
+            }
+            val stagingDir = File(externalRootDir, ".import_staging_${System.currentTimeMillis()}")
+            try {
+                extractRuntimeArchive(archiveFile, archiveNameHint, stagingDir)
+                coroutineContext.ensureActive()
+
+                val jreHome = findJreHomeDirectory(stagingDir)
+                    ?: throw IOException("Invalid Internal archive: missing bin/java or libjvm.so")
+
+                unpackPack200Files(jreHome)
+
+                val (detectedVersion, detectedTag) = detectImportedRuntimeVersion(jreHome, archiveNameHint)
+                val storageDir = getRuntimeStorageDir(detectedVersion)
+                val execDir = getRuntimeExecDir(detectedVersion)
+
+                deleteRuntime(detectedVersion)
+                storageDir.parentFile?.mkdirs()
+
+                if (!jreHome.renameTo(storageDir)) {
+                    jreHome.copyRecursively(storageDir, overwrite = true)
+                }
+                if (execDir.absolutePath != storageDir.absolutePath) {
+                    execDir.parentFile?.mkdirs()
+                    storageDir.copyRecursively(execDir, overwrite = true)
+                    applyExecutablePermissions(execDir)
+                }
+                applyExecutablePermissions(storageDir)
+
+                val markerValue = "imported:${detectedTag ?: detectedVersion.dirName}"
+                File(storageDir, INSTALLED_MARKER_FILE).writeText(markerValue)
+                if (execDir.absolutePath != storageDir.absolutePath) {
+                    File(execDir, INSTALLED_MARKER_FILE).writeText(markerValue)
+                }
+
+                getInstalledRuntime(detectedVersion, abi)
+                    ?: throw IOException("Imported runtime is incompatible with ${abi.androidAbi} (missing libjvm.so)")
+            } finally {
+                DomreiJliRunner.restoreWritablePermissions(stagingDir)
+                stagingDir.deleteRecursively()
+            }
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private fun extractRuntimeArchive(
+        archiveFile: File,
+        archiveNameHint: String?,
+        destinationDir: File
+    ) {
+        when (detectArchiveFormat(archiveFile, archiveNameHint)) {
+            RuntimeArchiveFormat.TAR_XZ -> extractTarXzArchive(archiveFile, destinationDir)
+            RuntimeArchiveFormat.TAR_GZ -> FileInputStream(archiveFile).use { fis ->
+                BufferedInputStream(fis, 64 * 1024).use { bis ->
+                    GzipCompressorInputStream(bis).use { gzis ->
+                        TarArchiveInputStream(gzis).use { tarIn ->
+                            extractTarEntries(tarIn, destinationDir)
                         }
                     }
                 }
             }
+            RuntimeArchiveFormat.TAR -> FileInputStream(archiveFile).use { fis ->
+                BufferedInputStream(fis, 64 * 1024).use { bis ->
+                    TarArchiveInputStream(bis).use { tarIn ->
+                        extractTarEntries(tarIn, destinationDir)
+                    }
+                }
+            }
+            RuntimeArchiveFormat.ZIP -> extractZipArchive(archiveFile, destinationDir)
+        }
+    }
+
+    private fun detectArchiveFormat(archiveFile: File, archiveNameHint: String?): RuntimeArchiveFormat {
+        val header = ByteArray(6)
+        val count = FileInputStream(archiveFile).use { it.read(header) }
+        if (count >= 6 &&
+            header[0] == 0xFD.toByte() &&
+            header[1] == 0x37.toByte() &&
+            header[2] == 0x7A.toByte() &&
+            header[3] == 0x58.toByte() &&
+            header[4] == 0x5A.toByte() &&
+            header[5] == 0x00.toByte()
+        ) {
+            return RuntimeArchiveFormat.TAR_XZ
+        }
+        if (count >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
+            return RuntimeArchiveFormat.TAR_GZ
+        }
+        if (count >= 4 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
+            return RuntimeArchiveFormat.ZIP
+        }
+        val lower = (archiveNameHint ?: archiveFile.name).trim().lowercase()
+        return when {
+            lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> RuntimeArchiveFormat.TAR_XZ
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> RuntimeArchiveFormat.TAR_GZ
+            lower.endsWith(".zip") -> RuntimeArchiveFormat.ZIP
+            lower.endsWith(".tar") -> RuntimeArchiveFormat.TAR
+            else -> throw IOException("Unsupported runtime archive format: ${archiveNameHint ?: archiveFile.name}")
+        }
+    }
+
+    /**
+     * Extracts a `.tar.xz` archive into `destinationDir`, preserving symbolic links and permissions.
+     */
+    fun extractTarXzArchive(archiveFile: File, destinationDir: File) {
+        FileInputStream(archiveFile).use { fis ->
+            BufferedInputStream(fis, 64 * 1024).use { bis ->
+                XZInputStream(bis).use { xzis ->
+                    TarArchiveInputStream(xzis).use { tarIn ->
+                        extractTarEntries(tarIn, destinationDir)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun extractTarEntries(tarIn: TarArchiveInputStream, destinationDir: File) {
+        destinationDir.mkdirs()
+        val canonicalDestPath = destinationDir.canonicalPath + File.separator
+        val pendingSymlinks = mutableListOf<Pair<File, String>>()
+        val buffer = ByteArray(32 * 1024)
+
+        var entry = tarIn.nextEntry
+        while (entry != null) {
+            val cleanName = entry.name.removePrefix("./").removePrefix("/")
+            if (cleanName.isNotEmpty()) {
+                val outFile = resolveSafeArchiveTarget(destinationDir, canonicalDestPath, cleanName, entry.name)
+                when {
+                    entry.isDirectory -> outFile.mkdirs()
+                    entry.isSymbolicLink -> pendingSymlinks += outFile to entry.linkName
+                    else -> {
+                        writeStreamToFile(tarIn, outFile, buffer)
+                        if ((entry.mode and 0b001_001_001) != 0 || isExecutableRuntimeEntry(cleanName)) {
+                            outFile.setExecutable(true, false)
+                        }
+                    }
+                }
+            }
+            entry = tarIn.nextEntry
         }
 
         for ((linkFile, targetPath) in pendingSymlinks) {
@@ -468,6 +600,147 @@ class JdkManager(
                     linkFile.setExecutable(true, false)
                 }
             }
+        }
+    }
+
+    private fun extractZipArchive(archiveFile: File, destinationDir: File) {
+        destinationDir.mkdirs()
+        val canonicalDestPath = destinationDir.canonicalPath + File.separator
+        val buffer = ByteArray(32 * 1024)
+        FileInputStream(archiveFile).use { fis ->
+            BufferedInputStream(fis, 64 * 1024).use { bis ->
+                ZipInputStream(bis).use { zipIn ->
+                    var entry = zipIn.nextEntry
+                    while (entry != null) {
+                        val cleanName = entry.name.removePrefix("./").removePrefix("/")
+                        if (cleanName.isNotEmpty()) {
+                            val outFile = resolveSafeArchiveTarget(destinationDir, canonicalDestPath, cleanName, entry.name)
+                            if (entry.isDirectory) {
+                                outFile.mkdirs()
+                            } else {
+                                writeStreamToFile(zipIn, outFile, buffer)
+                                if (isExecutableRuntimeEntry(cleanName)) {
+                                    outFile.setExecutable(true, false)
+                                }
+                            }
+                        }
+                        zipIn.closeEntry()
+                        entry = zipIn.nextEntry
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveSafeArchiveTarget(
+        destinationDir: File,
+        canonicalDestPath: String,
+        cleanName: String,
+        rawName: String
+    ): File {
+        val outFile = File(destinationDir, cleanName)
+        val canonicalOutPath = outFile.canonicalPath
+        if (!canonicalOutPath.startsWith(canonicalDestPath) &&
+            canonicalOutPath != destinationDir.canonicalPath
+        ) {
+            throw IOException("Blocked zip-slip entry: $rawName")
+        }
+        return outFile
+    }
+
+    private fun writeStreamToFile(input: InputStream, outFile: File, buffer: ByteArray) {
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) {
+            outFile.setWritable(true, true)
+            outFile.delete()
+        }
+        FileOutputStream(outFile).use { fos ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                fos.write(buffer, 0, read)
+            }
+        }
+    }
+
+    private fun isExecutableRuntimeEntry(cleanName: String): Boolean {
+        return cleanName.startsWith("bin/") ||
+            cleanName.contains("/bin/") ||
+            cleanName.endsWith(".so") ||
+            cleanName.endsWith("jexec") ||
+            cleanName.endsWith("jspawnhelper")
+    }
+
+    private fun findJreHomeDirectory(stagingDir: File): File? {
+        val queue = ArrayDeque<File>()
+        queue.add(stagingDir)
+        while (queue.isNotEmpty()) {
+            val dir = queue.removeFirst()
+            if (File(dir, "bin/java").isFile && containsLibJvm(dir)) {
+                return dir
+            }
+            dir.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name }?.forEach { child ->
+                queue.add(child)
+            }
+        }
+        return null
+    }
+
+    private fun containsLibJvm(homeDir: File): Boolean {
+        return listOf("lib", "jre/lib").any { rel ->
+            val sub = File(homeDir, rel)
+            sub.isDirectory && sub.walkTopDown().any { it.isFile && it.name == "libjvm.so" }
+        }
+    }
+
+    private fun detectImportedRuntimeVersion(
+        jreHome: File,
+        archiveNameHint: String?
+    ): Pair<JavaRuntimeVersion, String?> {
+        val releaseFile = File(jreHome, "release").takeIf { it.isFile }
+        if (releaseFile != null) {
+            val javaVersionLine = runCatching {
+                releaseFile.readLines().firstOrNull { it.trim().startsWith("JAVA_VERSION=") }
+            }.getOrNull()
+            val rawVer = javaVersionLine
+                ?.substringAfter('=')
+                ?.trim()
+                ?.trim('"', '\'')
+                ?.takeIf { it.isNotEmpty() }
+            if (rawVer != null) {
+                val major = parseJavaMajorVersion(rawVer)
+                if (major != null) {
+                    return JavaRuntimeVersion.fromMajor(major) to rawVer
+                }
+            }
+        }
+
+        if (File(jreHome, "lib/rt.jar").isFile ||
+            File(jreHome, "jre/lib/rt.jar").isFile ||
+            jreHome.walkTopDown().any { it.isFile && it.name == "rt.jar.pack" }
+        ) {
+            return JavaRuntimeVersion.JRE_8 to null
+        }
+
+        val hintMatch = archiveNameHint?.let {
+            Regex("""(?:jre|jdk|openjdk|java)[-_. ]?(25|21|17|8)(?!\d)""", RegexOption.IGNORE_CASE).find(it)
+        }
+        val hintMajor = hintMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (hintMajor != null) {
+            return JavaRuntimeVersion.fromMajor(hintMajor) to null
+        }
+
+        return JavaRuntimeVersion.JRE_21 to null
+    }
+
+    private fun parseJavaMajorVersion(rawVersion: String): Int? {
+        val cleaned = rawVersion.substringBefore('+').substringBefore('-').trim()
+        val parts = cleaned.split('.')
+        val first = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        return if (first == 1) {
+            parts.getOrNull(1)?.toIntOrNull() ?: 8
+        } else {
+            first
         }
     }
 
@@ -560,12 +833,15 @@ class JdkManager(
         val candidates = listOf(
             File(homeDir, "lib"),
             File(homeDir, "lib/server"),
+            File(homeDir, "lib/client"),
             File(homeDir, "lib/jli"),
             File(homeDir, "lib/${abi.jre8ArchDir}"),
             File(homeDir, "lib/${abi.jre8ArchDir}/server"),
+            File(homeDir, "lib/${abi.jre8ArchDir}/client"),
             File(homeDir, "lib/${abi.jre8ArchDir}/jli"),
             File(homeDir, "jre/lib/${abi.jre8ArchDir}"),
             File(homeDir, "jre/lib/${abi.jre8ArchDir}/server"),
+            File(homeDir, "jre/lib/${abi.jre8ArchDir}/client"),
             File(homeDir, "jre/lib/${abi.jre8ArchDir}/jli")
         )
         return candidates.filter { it.isDirectory }.distinctBy { it.absolutePath }
@@ -592,7 +868,7 @@ class JdkManager(
     private suspend fun downloadFileWithProgress(
         url: String,
         targetFile: File,
-        onProgress: (Float) -> Unit
+        onProgress: (fraction: Float, downloadedMb: Float, totalMb: Float, speedMbPerSec: Float) -> Unit
     ) {
         currentCoroutineContext().ensureActive()
         targetFile.parentFile?.mkdirs()
@@ -609,7 +885,21 @@ class JdkManager(
                 throw IOException("HTTP $code downloading $url")
             }
             val totalBytes = connection.contentLengthLong
+            val startMs = System.currentTimeMillis()
+            var lastEmitMs = 0L
             var downloadedBytes = 0L
+            fun emitTransfer(force: Boolean = false) {
+                if (totalBytes <= 0L) return
+                val now = System.currentTimeMillis()
+                if (!force && now - lastEmitMs < 50L) return
+                lastEmitMs = now
+                val fraction = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                val dlMb = downloadedBytes / (1024f * 1024f)
+                val totalMb = (totalBytes / (1024f * 1024f)).coerceAtLeast(dlMb)
+                val elapsedSec = ((now - startMs).coerceAtLeast(100L)) / 1000f
+                val speed = (dlMb / elapsedSec).coerceAtLeast(0f)
+                onProgress(fraction, dlMb, totalMb, speed)
+            }
             connection.inputStream.use { input ->
                 FileOutputStream(tempFile).use { output ->
                     val buffer = ByteArray(32 * 1024)
@@ -619,12 +909,11 @@ class JdkManager(
                         if (read < 0) break
                         output.write(buffer, 0, read)
                         downloadedBytes += read
-                        if (totalBytes > 0L) {
-                            onProgress((downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
-                        }
+                        emitTransfer()
                     }
                 }
             }
+            emitTransfer(force = true)
             if (targetFile.exists()) {
                 targetFile.delete()
             }
@@ -710,6 +999,22 @@ class JdkManager(
             }
 
             return JavaRuntimeVersion.JRE_21
+        }
+
+        /**
+         * Resolves the target OpenJDK runtime according to whether automatic selection is enabled.
+         */
+        fun resolveTargetRuntime(
+            mcVersion: String,
+            requiredJavaMajor: Int? = null,
+            autoSelectRuntime: Boolean = true,
+            manualRuntime: JavaRuntimeVersion = JavaRuntimeVersion.JRE_21
+        ): JavaRuntimeVersion {
+            return if (autoSelectRuntime) {
+                selectRuntimeForMinecraft(mcVersion = mcVersion, requiredJavaMajor = requiredJavaMajor)
+            } else {
+                manualRuntime
+            }
         }
     }
 }

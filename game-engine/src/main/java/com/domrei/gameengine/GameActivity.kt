@@ -1,10 +1,14 @@
 package com.domrei.gameengine
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -12,6 +16,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -26,6 +31,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import com.domrei.gameengine.runtime.DomreiJliRunner
 import com.domrei.gameengine.runtime.DomreiJvmService
 import org.json.JSONObject
@@ -51,6 +58,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private val surfaceHostView: View?
         get() = gameSurfaceView ?: gameTextureView
 
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var overlayRootContainer: FrameLayout
     private lateinit var controlsContainer: FrameLayout
     private lateinit var logOverlayContainer: LinearLayout
     private lateinit var logScrollView: ScrollView
@@ -77,20 +86,31 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var autoHiddenLogsOnGlCreated = false
     private var inputMmap: MappedByteBuffer? = null
     private val inputLock = Any()
+    private var backInvokedCallback: Any? = null
 
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var virtualLookX = 960f
     private var virtualLookY = 540f
     private var sneakToggled = false
+    private var resolutionScale: Int = 100
+    private var surfaceVsync: Boolean = false
     private var targetResolutionWidth: Int = 0
     private var targetResolutionHeight: Int = 0
     private var currentSurfaceWidth: Int = 0
     private var currentSurfaceHeight: Int = 0
+    @Volatile
+    private var requestMaxRefreshRate: Boolean = true
+    private var activeMaxRefreshRate: Float = 0f
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var renderHintSession: RenderHintSessionHandle? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        disableActivityWindowTransitions()
+        registerBackAsEscapeHandler()
         requestWindowFeature(Window.FEATURE_NO_TITLE)
+        HyperOsDisplayOptimizer.configureCutoutAndEdgeToEdge(window)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val specPath = intent?.getStringExtra(DomreiJvmService.EXTRA_SPEC_FILE_PATH)
@@ -107,14 +127,19 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val earlySpec = runCatching {
             DomreiJvmService.deserializeLaunchSpec(JSONObject(specFile!!.readText()))
         }.getOrNull()
+        resolutionScale = (earlySpec?.resolutionScale ?: 100).coerceIn(25, 100)
+        surfaceVsync = earlySpec?.surfaceVsync ?: false
         targetResolutionWidth = earlySpec?.windowWidth ?: 0
         targetResolutionHeight = earlySpec?.windowHeight ?: 0
+        requestMaxRefreshRate = earlySpec?.requestMaxRefreshRate ?: true
 
-        if (earlySpec?.requestMaxRefreshRate == true) {
-            applyMaxRefreshRate()
+        applyMaxRefreshRate()
+        HyperOsDisplayOptimizer.updateGameState(this, isLoading = true, uninterrupted = false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && earlySpec?.sustainedPerformanceMode == true) {
+            runCatching { window.setSustainedPerformanceMode(true) }
         }
 
-        val rootLayout = FrameLayout(this).apply {
+        rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
 
@@ -129,7 +154,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             true
         }
         if (earlySpec?.useSurfaceViewRendering != false) {
+            // Avoid full-screen window background overdraw underneath hardware SurfaceView
+            window.setBackgroundDrawable(null)
             gameSurfaceView = SurfaceView(this).apply {
+                holder.setFormat(PixelFormat.RGBA_8888)
                 if (targetResolutionWidth > 0 && targetResolutionHeight > 0) {
                     holder.setFixedSize(targetResolutionWidth, targetResolutionHeight)
                 }
@@ -175,9 +203,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             rootLayout.addView(gameTextureView, surfaceParams)
         }
 
+        overlayRootContainer = FrameLayout(this)
+        rootLayout.addView(
+            overlayRootContainer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        )
+
         // 1b. On-screen touch controls overlay (WASD + Sneak + Jump + PRI/SEC + INV)
         controlsContainer = buildTouchControlsOverlay()
-        rootLayout.addView(
+        overlayRootContainer.addView(
             controlsContainer,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -224,7 +261,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
         )
 
-        rootLayout.addView(
+        overlayRootContainer.addView(
             logOverlayContainer,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -403,7 +440,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
         )
 
-        rootLayout.addView(
+        overlayRootContainer.addView(
             topHudBar,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -414,15 +451,90 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
         )
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            overlayRootContainer.setOnApplyWindowInsetsListener { view, insets ->
+                val cutout = insets.displayCutout
+                if (cutout != null) {
+                    view.setPadding(
+                        cutout.safeInsetLeft,
+                        cutout.safeInsetTop,
+                        cutout.safeInsetRight,
+                        cutout.safeInsetBottom,
+                    )
+                } else {
+                    view.setPadding(0, 0, 0, 0)
+                }
+                insets
+            }
+        }
+        rootLayout.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val newW = right - left
+            val newH = bottom - top
+            val oldW = oldRight - oldLeft
+            val oldH = oldBottom - oldTop
+            if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH)) {
+                reconcileScaledSurfaceSize(newW, newH)
+            }
+        }
+
         setContentView(rootLayout)
         enableImmersiveFullscreen()
+        registerDisplayListener()
         startLogTailer()
+        listOf(controlsContainer, logOverlayContainer, topHudBar).forEach { overlayView ->
+            overlayView.alpha = 0f
+            overlayView.animate().alpha(1f).setDuration(240L).start()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyMaxRefreshRate()
+        applyActiveSurfaceFrameRate()
+        enableImmersiveFullscreen()
+        if (autoHiddenLogsOnGlCreated) {
+            HyperOsDisplayOptimizer.updateGameState(this, isLoading = false, uninterrupted = true)
+        }
+    }
+
+    override fun onPause() {
+        if (jvmStarted) {
+            HyperOsDisplayOptimizer.updateGameState(this, isLoading = false, uninterrupted = false)
+        }
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
+            applyMaxRefreshRate()
+            applyActiveSurfaceFrameRate()
             enableImmersiveFullscreen()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyMaxRefreshRate()
+        applyActiveSurfaceFrameRate()
+        enableImmersiveFullscreen()
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode)
+        enableImmersiveFullscreen()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && !logsVisible && ::logTextView.isInitialized) {
+            mainHandler.post {
+                if (!logsVisible) {
+                    logTextView.text = ""
+                }
+            }
         }
     }
 
@@ -440,6 +552,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /** Shared surface-ready path for both SurfaceView and TextureView. */
     private fun onGameSurfaceReady(surface: Surface, width: Int, height: Int) {
+        HyperOsDisplayOptimizer.applySurfaceFrameRate(
+            surface = surface,
+            refreshRate = activeMaxRefreshRate,
+            requestMaxRefreshRate = requestMaxRefreshRate,
+            surfaceVsync = surfaceVsync,
+        )
         val winPtr = DomreiJliRunner.acquireNativeWindowPointer(surface)
         activeNativeWindowPtr = winPtr
 
@@ -473,6 +591,22 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun reconcileScaledSurfaceSize(containerWidth: Int, containerHeight: Int) {
+        if (containerWidth <= 0 || containerHeight <= 0) return
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        val (scaledW, scaledH) = HyperOsDisplayOptimizer.computeScaledResolution(
+            containerWidth = containerWidth,
+            containerHeight = containerHeight,
+            resolutionScale = resolutionScale,
+            enforceLandscapeFloor = !inMultiWindow,
+        )
+        if (scaledW == targetResolutionWidth && scaledH == targetResolutionHeight) return
+        targetResolutionWidth = scaledW
+        targetResolutionHeight = scaledH
+        gameSurfaceView?.holder?.setFixedSize(scaledW, scaledH)
+        gameTextureView?.surfaceTexture?.setDefaultBufferSize(scaledW, scaledH)
+    }
+
     private fun onGameSurfaceDestroyed() {
         val ptr = activeNativeWindowPtr
         activeNativeWindowPtr = 0L
@@ -481,28 +615,58 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Switches the game window to the device's highest-refresh display mode. */
-    @Suppress("DEPRECATION")
+    /** Switches the game window to the device's highest-refresh display mode matching its active resolution. */
     private fun applyMaxRefreshRate() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val display = window.windowManager.defaultDisplay
-            val bestMode = display.supportedModes.maxByOrNull { it.refreshRate }
-            val refreshRate = bestMode?.refreshRate ?: display.refreshRate
-            if (bestMode != null) {
-                window.attributes = window.attributes.apply {
-                    preferredDisplayModeId = bestMode.modeId
+        val refreshRate = HyperOsDisplayOptimizer.applyPreferredRefreshRate(this, requestMaxRefreshRate)
+        activeMaxRefreshRate = refreshRate
+        System.setProperty("domrei.refreshRate", refreshRate.toString())
+        renderHintSession?.updateTargetRefreshRate(refreshRate)
+    }
+
+    private fun applyActiveSurfaceFrameRate() {
+        val activeSurface = when {
+            gameSurfaceView?.holder?.surface?.isValid == true -> gameSurfaceView?.holder?.surface
+            textureSurface?.isValid == true -> textureSurface
+            else -> null
+        } ?: return
+        HyperOsDisplayOptimizer.applySurfaceFrameRate(
+            surface = activeSurface,
+            refreshRate = activeMaxRefreshRate,
+            requestMaxRefreshRate = requestMaxRefreshRate,
+            surfaceVsync = surfaceVsync,
+        )
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val activeDisplayId = HyperOsDisplayOptimizer.resolveActivityDisplay(this@GameActivity)?.displayId
+                if (activeDisplayId == null || activeDisplayId == displayId) {
+                    applyMaxRefreshRate()
+                    applyActiveSurfaceFrameRate()
                 }
             }
-            // Visible to the in-process OpenJDK JVM and the GLFW bridge.
-            System.setProperty("domrei.refreshRate", refreshRate.toString())
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            window.setPreferMinimalPostProcessing(true)
-        }
+        displayListener = listener
+        runCatching { dm.registerDisplayListener(listener, mainHandler) }
+    }
+
+    private fun unregisterDisplayListener() {
+        val listener = displayListener ?: return
+        displayListener = null
+        runCatching { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
     }
 
     override fun onDestroy() {
+        unregisterDisplayListener()
+        unregisterBackAsEscapeHandler()
         logPollingActive = false
+        runCatching { renderHintSession?.close() }
+        renderHintSession = null
         val ptr = activeNativeWindowPtr
         activeNativeWindowPtr = 0L
         if (ptr != 0L) {
@@ -511,11 +675,60 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         super.onDestroy()
     }
 
+    private fun registerBackAsEscapeHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val callback = OnBackInvokedCallback {
+                tapGlfwKey(GLFW_KEY_ESCAPE)
+            }
+            backInvokedCallback = callback
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                callback,
+            )
+        }
+    }
+
+    private fun unregisterBackAsEscapeHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            (backInvokedCallback as? OnBackInvokedCallback)?.let { callback ->
+                runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
+            }
+            backInvokedCallback = null
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                tapGlfwKey(GLFW_KEY_ESCAPE)
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onBackPressed() {
+        tapGlfwKey(GLFW_KEY_ESCAPE)
+    }
+
+    companion object {
+        private const val GLFW_KEY_ESCAPE = 256
+    }
+
     private fun startMinecraftJvmThread(nativeWindowPtr: Long, surfaceWidth: Int, surfaceHeight: Int) {
         val currentSpecFile = specFile ?: return
         val currentLogFile = logFile ?: return
 
         thread(name = "Domrei-OpenJDK-Main", isDaemon = false) {
+            // Give the main / Render thread display scheduling priority + ADPF hint on Android EAS/CFS
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            val hintSession = HyperOsDisplayOptimizer.createRenderHintSession(
+                context = this,
+                renderTid = Process.myTid(),
+                targetRefreshRate = activeMaxRefreshRate,
+            )
+            renderHintSession = hintSession
             val rawSpec = runCatching {
                 DomreiJvmService.deserializeLaunchSpec(JSONObject(currentSpecFile.readText()))
             }.getOrElse { err ->
@@ -550,7 +763,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             )
 
             mainHandler.post {
-                statusBadgeView.text = "${spec.instanceName} • ${spec.renderer.customDisplayName ?: spec.renderer.type.displayName}"
+                statusBadgeView.text = "${spec.instanceName} • ${spec.renderer.type.displayName}"
             }
 
             val exitFile = File(spec.gameDir, DomreiJvmService.EXIT_FILE_NAME)
@@ -565,7 +778,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 DomreiJliRunner.launchInCurrentProcess(
                     spec = spec,
                     logFile = currentLogFile,
-                    nativeWindowPtr = nativeWindowPtr
+                    nativeWindowPtr = nativeWindowPtr,
+                    nativeLibraryDir = applicationInfo.nativeLibraryDir?.let { File(it) }
                 ) { diag ->
                     appendDirectLog(currentLogFile, diag)
                 }
@@ -591,11 +805,19 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             var pointer = 0L
             val linesBuffer = ArrayDeque<String>(180)
             while (logPollingActive) {
-                if (currentLogFile.isFile && currentLogFile.length() > pointer) {
+                val shouldRead = logsVisible || !autoHiddenLogsOnGlCreated
+                if (shouldRead && currentLogFile.isFile && currentLogFile.length() > pointer) {
                     var changed = false
                     runCatching {
                         RandomAccessFile(currentLogFile, "r").use { raf ->
-                            raf.seek(pointer)
+                            val fileLen = raf.length()
+                            if (fileLen - pointer > 64 * 1024L && logsVisible) {
+                                // Skip stale megabytes of GL spam when reopening logs cleanly
+                                raf.seek(fileLen - 32 * 1024L)
+                                raf.readLine()
+                            } else {
+                                raf.seek(pointer)
+                            }
                             var line = raf.readLine()
                             while (line != null) {
                                 if (linesBuffer.size >= 160) {
@@ -605,6 +827,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                                 changed = true
                                 if (!autoHiddenLogsOnGlCreated && (line.contains("[DomreiGLFW] Attached EGL WindowSurface") || line.contains("Sound engine started"))) {
                                     autoHiddenLogsOnGlCreated = true
+                                    HyperOsDisplayOptimizer.updateGameState(
+                                        this@GameActivity,
+                                        isLoading = false,
+                                        uninterrupted = true,
+                                    )
                                     mainHandler.post {
                                         setLogsOverlayVisible(false)
                                     }
@@ -614,17 +841,19 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                             pointer = raf.filePointer
                         }
                     }
-                    if (changed) {
+                    if (changed && logsVisible) {
                         val snapshot = linesBuffer.joinToString("\n")
                         mainHandler.post {
-                            logTextView.text = snapshot
-                            logScrollView.post {
-                                logScrollView.fullScroll(View.FOCUS_DOWN)
+                            if (logsVisible) {
+                                logTextView.text = snapshot
+                                logScrollView.post {
+                                    logScrollView.fullScroll(View.FOCUS_DOWN)
+                                }
                             }
                         }
                     }
                 }
-                Thread.sleep(150L)
+                Thread.sleep(if (logsVisible) 150L else 500L)
             }
         }
     }
@@ -633,6 +862,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         logsVisible = visible
         logOverlayContainer.visibility = if (visible) View.VISIBLE else View.GONE
         toggleLogsButton.text = if (visible) "Hide Logs" else "Show Logs"
+    }
+
+    override fun finish() {
+        super.finish()
+        disableActivityWindowTransitions()
+    }
+
+    private fun disableActivityWindowTransitions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     private fun finishAndKillJvm() {
@@ -646,15 +890,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Process.killProcess(Process.myPid())
     }
 
+    @Suppress("DEPRECATION")
     private fun enableImmersiveFullscreen() {
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
             window.insetsController?.let { controller ->
-                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (inMultiWindow) {
+                    controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                } else {
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
             }
-        } else {
+        } else if (!inMultiWindow) {
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = (
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -808,21 +1058,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun createHoldKeyButton(label: String, glfwKey: Int): TextView {
+        val inactiveBg = createPadButtonDrawable(active = false)
+        val activeBg = createPadButtonDrawable(active = true)
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
-            background = createPadButtonDrawable(active = false)
+            background = inactiveBg
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        background = createPadButtonDrawable(active = true)
+                        if (background !== activeBg) background = activeBg
                         writeInputEvent(type = 3, p1 = glfwKey, p2 = 0, p3 = 1, f1 = 0f, f2 = 0f)
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        background = createPadButtonDrawable(active = false)
+                        if (background !== inactiveBg) background = inactiveBg
                         writeInputEvent(type = 3, p1 = glfwKey, p2 = 0, p3 = 0, f1 = 0f, f2 = 0f)
                     }
                 }
@@ -832,21 +1084,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun createHoldMouseButton(label: String, button: Int): TextView {
+        val inactiveBg = createPadButtonDrawable(active = false)
+        val activeBg = createPadButtonDrawable(active = true)
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
-            background = createPadButtonDrawable(active = false)
+            background = inactiveBg
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        background = createPadButtonDrawable(active = true)
+                        if (background !== activeBg) background = activeBg
                         writeInputEvent(type = 2, p1 = button, p2 = 1, p3 = 0, f1 = virtualLookX, f2 = virtualLookY)
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        background = createPadButtonDrawable(active = false)
+                        if (background !== inactiveBg) background = inactiveBg
                         writeInputEvent(type = 2, p1 = button, p2 = 0, p3 = 0, f1 = virtualLookX, f2 = virtualLookY)
                     }
                 }
@@ -870,7 +1124,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun isCursorGrabbed(): Boolean {
         val buf = inputMmap ?: return false
-        return runCatching { buf.getInt(8) == 1 }.getOrDefault(false)
+        return try {
+            buf.getInt(8) == 1
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun handleSurfaceTouchEvent(event: MotionEvent) {
@@ -932,7 +1190,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun writeInputEvent(type: Int, p1: Int, p2: Int, p3: Int, f1: Float, f2: Float) {
         val buf = inputMmap ?: return
         synchronized(inputLock) {
-            runCatching {
+            try {
                 val writeIdx = buf.getInt(0)
                 val slotOffset = 64 + (writeIdx and 31) * 24
                 buf.putInt(slotOffset, type)
@@ -942,6 +1200,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 buf.putFloat(slotOffset + 16, f1)
                 buf.putFloat(slotOffset + 20, f2)
                 buf.putInt(0, writeIdx + 1)
+            } catch (_: Throwable) {
             }
         }
     }

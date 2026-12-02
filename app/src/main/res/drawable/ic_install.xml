@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Downward arrow onto package -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,3.5V12.5M8.3,9.0L12,12.7L15.7,9.0"
+        android:strokeWidth="1.95"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Package base tray -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M5.5,15.0H18.5C19.33,15.0 20,15.67 20,16.5V18.5C20,19.33 19.33,20 18.5,20H5.5C4.67,20 4,19.33 4,18.5V16.5C4,15.67 4.67,15.0 5.5,15.0Z"
+        android:strokeWidth="1.95"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

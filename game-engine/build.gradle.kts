@@ -8,10 +8,18 @@ plugins {
 android {
     namespace = "com.domrei.gameengine"
     compileSdk = 35
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         minSdk = 24
         consumerProguardFiles("consumer-rules.pro")
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
     }
 
     compileOptions {

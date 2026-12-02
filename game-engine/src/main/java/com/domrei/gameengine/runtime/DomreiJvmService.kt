@@ -136,8 +136,10 @@ class DomreiJvmService : Service() {
                 put("rendererType", spec.renderer.type.name)
                 put("rendererNativeLibFile", spec.renderer.nativeLibFile.absolutePath)
                 put("rendererNativeLibDir", spec.renderer.nativeLibDir.absolutePath)
-                put("rendererConfigFile", spec.renderer.configFile?.absolutePath ?: "")
+                put("rendererLwjglNativesDir", spec.renderer.lwjglNativesDir.absolutePath)
+                put("rendererDlopenLibPaths", JSONArray(spec.renderer.dlopenLibPaths))
                 put("rendererCustomDisplayName", spec.renderer.customDisplayName ?: "")
+                put("rendererConfigFile", spec.renderer.configFile?.absolutePath ?: "")
                 put("rendererEnv", JSONObject(spec.renderer.environmentVars))
                 put("rendererJvmProps", JSONObject(spec.renderer.jvmSystemProperties))
                 put("gameDir", spec.gameDir.absolutePath)
@@ -149,9 +151,14 @@ class DomreiJvmService : Service() {
                 put("environment", JSONObject(spec.environment))
                 put("windowWidth", spec.windowWidth)
                 put("windowHeight", spec.windowHeight)
+                put("resolutionScale", spec.resolutionScale)
                 put("requestMaxRefreshRate", spec.requestMaxRefreshRate)
                 put("useSystemVulkanDriver", spec.useSystemVulkanDriver)
+                put("vulkanDriverLibPath", spec.vulkanDriverLibPath ?: "")
+                put("vulkanIcdPath", spec.vulkanIcdPath ?: "")
                 put("useSurfaceViewRendering", spec.useSurfaceViewRendering)
+                put("sustainedPerformanceMode", spec.sustainedPerformanceMode)
+                put("surfaceVsync", spec.surfaceVsync)
             }
         }
 
@@ -177,14 +184,28 @@ class DomreiJvmService : Service() {
             val rendererPropsObj = json.optJSONObject("rendererJvmProps") ?: JSONObject()
             val rendererProps = rendererPropsObj.keys().asSequence().associateWith { rendererPropsObj.getString(it) }
 
+            val rendererNativeLibDir = File(json.getString("rendererNativeLibDir"))
+            val rendererLwjglNativesDir = json.optString("rendererLwjglNativesDir")
+                .takeIf { it.isNotBlank() }
+                ?.let(::File)
+                ?: rendererNativeLibDir
+            val dlopenArr = json.optJSONArray("rendererDlopenLibPaths") ?: JSONArray()
+            val dlopenLibPaths = (0 until dlopenArr.length()).mapNotNull {
+                dlopenArr.optString(it).takeIf { path -> path.isNotBlank() }
+            }
+            val customDisplayName = json.optString("rendererCustomDisplayName")
+                .takeIf { it.isNotBlank() }
+
             val renderer = PreparedRenderer(
                 type = RendererType.valueOf(json.getString("rendererType")),
                 nativeLibFile = File(json.getString("rendererNativeLibFile")),
-                nativeLibDir = File(json.getString("rendererNativeLibDir")),
+                nativeLibDir = rendererNativeLibDir,
                 configFile = json.optString("rendererConfigFile").takeIf { it.isNotBlank() }?.let(::File),
                 environmentVars = rendererEnv,
                 jvmSystemProperties = rendererProps,
-                customDisplayName = json.optString("rendererCustomDisplayName").takeIf { it.isNotBlank() }
+                lwjglNativesDir = rendererLwjglNativesDir,
+                dlopenLibPaths = dlopenLibPaths,
+                customDisplayName = customDisplayName
             )
 
             val cpArr = json.optJSONArray("classpathEntries") ?: JSONArray()
@@ -216,9 +237,14 @@ class DomreiJvmService : Service() {
                 environment = env,
                 windowWidth = json.optInt("windowWidth", 1920),
                 windowHeight = json.optInt("windowHeight", 1080),
-                requestMaxRefreshRate = json.optBoolean("requestMaxRefreshRate", false),
+                resolutionScale = json.optInt("resolutionScale", 100).coerceIn(25, 100),
+                requestMaxRefreshRate = json.optBoolean("requestMaxRefreshRate", true),
                 useSystemVulkanDriver = json.optBoolean("useSystemVulkanDriver", false),
-                useSurfaceViewRendering = json.optBoolean("useSurfaceViewRendering", true)
+                vulkanDriverLibPath = json.optString("vulkanDriverLibPath").takeIf { it.isNotBlank() },
+                vulkanIcdPath = json.optString("vulkanIcdPath").takeIf { it.isNotBlank() },
+                useSurfaceViewRendering = json.optBoolean("useSurfaceViewRendering", true),
+                sustainedPerformanceMode = json.optBoolean("sustainedPerformanceMode", false),
+                surfaceVsync = json.optBoolean("surfaceVsync", false)
             )
         }
     }

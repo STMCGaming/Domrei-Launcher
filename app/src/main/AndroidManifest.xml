@@ -4,7 +4,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Queries to discover installed ZalithLauncher2 / FCL renderer plugin apps without special permissions -->
+    <!-- Discover installed ZalithLauncher2 / FCL renderer plugin APKs without special permissions -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -18,18 +18,20 @@
     <application
         android:allowBackup="true"
         android:allowNativeHeapPointerTagging="false"
+        android:appCategory="game"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:memtagMode="off"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.DomreiLauncher"
         android:usesCleartextTraffic="true"
-        tools:targetApi="31">
+        tools:targetApi="33">
         <activity
             android:name=".LauncherActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density"
             android:exported="true"
             android:label="@string/app_name"
             android:screenOrientation="sensorLandscape"

@@ -52,6 +52,7 @@ kotlin {
 dependencies {
     implementation(project(":skinview"))
     implementation(project(":game-engine"))
+    implementation(project(":Domrei-UI-Components"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

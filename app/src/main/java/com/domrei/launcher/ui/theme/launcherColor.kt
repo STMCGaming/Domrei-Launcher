@@ -27,8 +27,8 @@ object LauncherColorTokens {
     val Pink40 = Color(0xFF7D5260)
 
     // Default user-customizable accent
-    val DefaultAccent = Color(0xFFFFDF8E)
-    val DefaultAccentSecondary = Color(0xFFFFB84D)
+    val DefaultAccent = Color(0xFF7CC4FF)
+    val DefaultAccentSecondary = Color(0xFF429BF5)
     val DarkInk = Color(0xFF0A1224)
 
     // Hue rainbow stops for interactive Color Picker bar

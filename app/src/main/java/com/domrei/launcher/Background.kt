@@ -182,6 +182,12 @@ fun LauncherBackground(
 
 private data class StarSpec(val xFrac: Float, val yFrac: Float, val radiusBlocks: Float, val phase: Float)
 private data class CloudSpec(val baseXFrac: Float, val yFrac: Float, val speed: Float, val scale: Float, val blocks: IntArray)
+private class SunsetBrushCache(
+    var width: Float = -1f,
+    var height: Float = -1f,
+    var skyBrush: Brush? = null,
+    var horizonBrush: Brush? = null,
+)
 
 @Composable
 fun MinecraftSunsetBackground(
@@ -302,6 +308,7 @@ fun MinecraftSunsetBackground(
             4, 5, 5, 4, 4, 3, 3, 2, 2, 3, 3, 4, 4, 3, 3, 4
         )
     }
+    val brushCache = remember { SunsetBrushCache() }
 
     Canvas(modifier = modifier) {
         val timeSeconds = timeState.value
@@ -313,9 +320,10 @@ fun MinecraftSunsetBackground(
         val block = (h / 64f).coerceAtLeast(2f)
         val horizonY = h * 0.68f
 
-        // 1. Multi-stop Minecraft Night Sky Gradient
-        drawRect(
-            brush = Brush.verticalGradient(
+        if (brushCache.width != w || brushCache.height != h || brushCache.skyBrush == null || brushCache.horizonBrush == null) {
+            brushCache.width = w
+            brushCache.height = h
+            brushCache.skyBrush = Brush.verticalGradient(
                 0.00f to LauncherColorTokens.Background.SkyStop0,
                 0.22f to LauncherColorTokens.Background.SkyStop1,
                 0.45f to LauncherColorTokens.Background.SkyStop2,
@@ -324,7 +332,19 @@ fun MinecraftSunsetBackground(
                 1.00f to LauncherColorTokens.Background.SkyStop5,
                 startY = 0f,
                 endY = horizonY + block * 6f,
-            ),
+            )
+            brushCache.horizonBrush = Brush.verticalGradient(
+                0.0f to LauncherColorTokens.Transparent,
+                0.5f to LauncherColorTokens.Background.HorizonGlowMid,
+                1.0f to LauncherColorTokens.Background.HorizonGlowEnd,
+                startY = horizonY - block * 14f,
+                endY = horizonY + block * 4f,
+            )
+        }
+
+        // 1. Multi-stop Minecraft Night Sky Gradient
+        drawRect(
+            brush = brushCache.skyBrush!!,
             size = Size(w, h),
         )
 
@@ -351,13 +371,7 @@ fun MinecraftSunsetBackground(
 
         // 4. Cool Moonlit Horizon Mist Glow
         drawRect(
-            brush = Brush.verticalGradient(
-                0.0f to LauncherColorTokens.Transparent,
-                0.5f to LauncherColorTokens.Background.HorizonGlowMid,
-                1.0f to LauncherColorTokens.Background.HorizonGlowEnd,
-                startY = horizonY - block * 14f,
-                endY = horizonY + block * 4f,
-            ),
+            brush = brushCache.horizonBrush!!,
             topLeft = Offset(0f, horizonY - block * 14f),
             size = Size(w, block * 18f),
         )
@@ -818,20 +832,32 @@ private fun CustomGifBackground(
             MinecraftSunsetBackground(modifier = modifier)
         }
     } else {
-        // API 24..27 fallback using android.graphics.Movie
-        val movie = remember(source) {
-            runCatching {
-                val stream: InputStream? = when {
-                    source.uri != null -> context.contentResolver.openInputStream(source.uri)
-                    source.resId != null -> context.resources.openRawResource(source.resId)
-                    source.assetPath != null -> context.assets.open(source.assetPath)
-                    else -> null
-                }
-                stream?.use { android.graphics.Movie.decodeStream(it) }
-            }.getOrNull()
+        // API 24..27 fallback using android.graphics.Movie decoded off the main thread
+        var movieState by remember(source) { mutableStateOf<android.graphics.Movie?>(null) }
+        var movieFailed by remember(source) { mutableStateOf(false) }
+
+        LaunchedEffect(source) {
+            movieFailed = false
+            val decoded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream: InputStream? = when {
+                        source.uri != null -> context.contentResolver.openInputStream(source.uri)
+                        source.resId != null -> context.resources.openRawResource(source.resId)
+                        source.assetPath != null -> context.assets.open(source.assetPath)
+                        else -> null
+                    }
+                    stream?.use { android.graphics.Movie.decodeStream(it) }
+                }.getOrNull()
+            }
+            if (decoded != null && decoded.width() > 0 && decoded.height() > 0) {
+                movieState = decoded
+            } else {
+                movieFailed = true
+            }
         }
 
-        if (movie != null && movie.width() > 0 && movie.height() > 0) {
+        val movie = movieState
+        if (movie != null) {
             var elapsedMs by remember { mutableFloatStateOf(0f) }
             LaunchedEffect(movie) {
                 var startNanos = -1L
@@ -856,7 +882,7 @@ private fun CustomGifBackground(
                     restore()
                 }
             }
-        } else {
+        } else if (movieFailed) {
             MinecraftSunsetBackground(modifier = modifier)
         }
     }

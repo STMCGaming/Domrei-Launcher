@@ -62,7 +62,8 @@ fun SkinViewer(
     val effectiveConfig = remember(config, nameTag) {
         if (nameTag != null) config.copy(nameTag = nameTag) else config
     }
-    val defaultSkin = remember { DefaultSkin.create() }
+    val fallbackSkin = remember(skin == null) { if (skin == null) DefaultSkin.create() else null }
+    val resolvedSkin = skin ?: fallbackSkin
     val holder = remember { arrayOfNulls<SkinView>(1) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var lifecycleResumed by remember { mutableStateOf(true) }
@@ -85,7 +86,7 @@ fun SkinViewer(
         factory = { context ->
             SkinView(context, transparent = effectiveConfig.transparentBackground).also {
                 it.config = effectiveConfig
-                it.setSkin(skin ?: defaultSkin)
+                it.setSkin(resolvedSkin)
                 it.setCape(cape)
                 it.setPaused(isPaused)
                 holder[0] = it
@@ -93,7 +94,7 @@ fun SkinViewer(
         },
         update = { view ->
             view.config = effectiveConfig
-            view.setSkin(skin ?: defaultSkin)
+            view.setSkin(resolvedSkin)
             view.setCape(cape)
             view.setPaused(isPaused)
             controller?.view = view

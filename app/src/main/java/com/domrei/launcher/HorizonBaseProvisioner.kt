@@ -1,6 +1,9 @@
 package com.domrei.launcher
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -64,6 +67,7 @@ internal object HorizonBaseProvisioner {
                 }
             }
 
+            var assetIndexId: String? = null
             manifest.optJSONObject("assetIndex")?.let { index ->
                 val id = index.optString("id")
                 val url = index.optString("url")
@@ -73,9 +77,45 @@ internal object HorizonBaseProvisioner {
                         onProgress("asset index $id")
                         download(url, target)
                     }
+                    assetIndexId = id
                 }
             }
+            // The asset objects the index names: sounds, languages, built-in packs, the panorama.
+            assetIndexId?.let { id -> downloadAssetObjects(rootDir, id, onProgress) }
             Unit
+        }
+    }
+
+    private const val ASSET_BASE = "https://resources.download.minecraft.net"
+
+    /**
+     * Downloads every asset object the index names, under `assets/objects/<first two>/<hash>`,
+     * skipping ones already present with the right SHA-1. Sounds, languages, the built-in packs
+     * and the title panorama all come from here.
+     */
+    private suspend fun downloadAssetObjects(
+        rootDir: File,
+        indexId: String,
+        onProgress: (String) -> Unit,
+    ) {
+        val indexFile = File(rootDir, "assets/indexes/$indexId.json")
+        if (!indexFile.isFile) return
+        val objects = JSONObject(indexFile.readText(Charsets.UTF_8)).optJSONObject("objects") ?: return
+        val hashes = objects.keys().asSequence().toList()
+        var done = 0
+        for (chunk in hashes.chunked(12)) {
+            coroutineScope {
+                chunk.map { hash ->
+                    async(Dispatchers.IO) {
+                        val target = File(rootDir, "assets/objects/${hash.take(2)}/$hash")
+                        if (!matches(target, hash)) {
+                            download("$ASSET_BASE/${hash.take(2)}/$hash", target)
+                        }
+                    }
+                }.awaitAll()
+            }
+            done += chunk.size
+            onProgress("assets $done/${hashes.size}")
         }
     }
 

@@ -307,60 +307,81 @@ val initialAccount = bridge.selectedAccount
                     // Android target ships.
                     if (targetInstance.loaderType == InstanceLoaderType.HORIZON) {
                         // Horizon runs as its own native Activity (HorizonLauncher) in this process.
-                        // Its prepare imports the pinned Minecraft version from the shared folder;
-                        // when those files aren't there yet, download them first (the pinned
-                        // manifest is bundled with the preparer root, so the import matches).
+                        // On Play it needs two things: Java 25 (its exporters) and the pinned
+                        // Minecraft version (its prepare imports it). Fetch whichever is missing,
+                        // with progress, before the client starts.
                         val version = targetInstance.mcVersion
+                        ui.activeEngineTask = InstanceInstallTask(
+                            id = "horizon_prepare_${targetInstance.id}",
+                            instanceName = targetInstance.name,
+                            loaderType = targetInstance.loaderType,
+                            mcVersion = version,
+                            loaderVersion = targetInstance.loaderVersion,
+                            isInstanceInstall = false,
+                            customStatusTitle = "Preparing Horizon $version",
+                        )
+                        fun report(stage: String, fraction: Float = 0f) {
+                            ui.engineSnapshot = InstallProgressSnapshot(
+                                progress = fraction,
+                                currentFileName = stage,
+                                downloadedMb = 0f,
+                                totalMb = 1f,
+                                speedMbPerSec = 0f,
+                                files = emptyList(),
+                                isComplete = false,
+                                statusTitle = "Preparing Horizon $version",
+                                statusSubtitle = stage,
+                            )
+                        }
+                        fun reportFailure(error: String) {
+                            ui.engineSnapshot = InstallProgressSnapshot(
+                                progress = 0f,
+                                currentFileName = error,
+                                downloadedMb = 0f,
+                                totalMb = 1f,
+                                speedMbPerSec = 0f,
+                                files = emptyList(),
+                                isComplete = false,
+                                statusTitle = targetInstance.name,
+                                statusSubtitle = error,
+                                errorMessage = error,
+                            )
+                        }
+
+                        // 1. Java 25 (the pinned runtime) for Horizon's exporters.
+                        var effectiveJavaHome = javaHome
+                        if (effectiveJavaHome.isNullOrBlank()) {
+                            report("Java 25 runtime")
+                            val runtime = bridge.gameEngine.jdkManager.ensureRuntimeInstalled(
+                                version = JavaRuntimeVersion.JRE_25,
+                            ) { progress -> report(progress.stage, progress.progressFraction) }
+                            if (runtime.isFailure) {
+                                reportFailure(runtime.exceptionOrNull()?.message ?: "Java 25 download failed")
+                                delay(2600L)
+                                return
+                            }
+                            effectiveJavaHome = runtime.getOrThrow().execHomeDir.absolutePath
+                        }
+
+                        // 2. The pinned Minecraft files Horizon's prepare imports.
                         val pinned = File(
                             HorizonLauncher.ensureRoot(bridge.context),
                             ".local/minecraft/$version/manifest.json",
                         )
                         if (pinned.isFile) {
-                            ui.activeEngineTask = InstanceInstallTask(
-                                id = "horizon_base_${targetInstance.id}",
-                                instanceName = targetInstance.name,
-                                loaderType = targetInstance.loaderType,
-                                mcVersion = version,
-                                loaderVersion = targetInstance.loaderVersion,
-                                isInstanceInstall = false,
-                                customStatusTitle = "Preparing Horizon $version",
-                            )
                             val provision = HorizonBaseProvisioner.ensure(
                                 rootDir = bridge.instanceManager.rootDir,
                                 pinnedManifest = pinned,
                                 version = version,
-                                onProgress = { detail ->
-                                    ui.engineSnapshot = InstallProgressSnapshot(
-                                        progress = 0f,
-                                        currentFileName = detail,
-                                        downloadedMb = 0f,
-                                        totalMb = 1f,
-                                        speedMbPerSec = 0f,
-                                        files = emptyList(),
-                                        isComplete = false,
-                                        statusTitle = "Preparing Horizon $version",
-                                        statusSubtitle = detail,
-                                    )
-                                },
+                                onProgress = { detail -> report(detail) },
                             )
                             if (provision.isFailure) {
-                                val error = provision.exceptionOrNull()?.message ?: "download failed"
-                                ui.engineSnapshot = InstallProgressSnapshot(
-                                    progress = 0f,
-                                    currentFileName = error,
-                                    downloadedMb = 0f,
-                                    totalMb = 1f,
-                                    speedMbPerSec = 0f,
-                                    files = emptyList(),
-                                    isComplete = false,
-                                    statusTitle = targetInstance.name,
-                                    statusSubtitle = error,
-                                    errorMessage = error,
-                                )
+                                reportFailure(provision.exceptionOrNull()?.message ?: "download failed")
                                 delay(2600L)
                                 return
                             }
                         }
+
                         ui.isPlayTransitionActive = false
                         ui.gameActivityStartedForTransition = false
                         ui.launchingInstanceName = ""
@@ -369,7 +390,7 @@ val initialAccount = bridge.selectedAccount
                             context = bridge.context,
                             instance = targetInstance,
                             instanceManager = bridge.instanceManager,
-                            javaHome = javaHome,
+                            javaHome = effectiveJavaHome,
                         )
                         return
                     }

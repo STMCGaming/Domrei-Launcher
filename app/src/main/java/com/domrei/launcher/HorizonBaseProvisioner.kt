@@ -101,21 +101,27 @@ internal object HorizonBaseProvisioner {
         val indexFile = File(rootDir, "assets/indexes/$indexId.json")
         if (!indexFile.isFile) return
         val objects = JSONObject(indexFile.readText(Charsets.UTF_8)).optJSONObject("objects") ?: return
-        val hashes = objects.keys().asSequence().toList()
+        // `objects` maps an asset name ("icons/minecraft.icns") to { hash, size }; the object lives
+        // under assets/objects/<first two hex digits of the hash>/<hash>.
+        val names = objects.keys().asSequence().toList()
         var done = 0
-        for (chunk in hashes.chunked(12)) {
+        for (chunk in names.chunked(12)) {
             coroutineScope {
-                chunk.map { hash ->
+                chunk.map { name ->
                     async(Dispatchers.IO) {
+                        val hash = objects.optJSONObject(name)?.optString("hash").orEmpty()
+                        if (hash.isBlank()) return@async
                         val target = File(rootDir, "assets/objects/${hash.take(2)}/$hash")
                         if (!matches(target, hash)) {
-                            download("$ASSET_BASE/${hash.take(2)}/$hash", target)
+                            // Best effort: one unreachable object must not abort the whole prepare;
+                            // the preparer reports any it actually needed.
+                            runCatching { download("$ASSET_BASE/${hash.take(2)}/$hash", target) }
                         }
                     }
                 }.awaitAll()
             }
             done += chunk.size
-            onProgress("assets $done/${hashes.size}")
+            onProgress("assets $done/${names.size}")
         }
     }
 

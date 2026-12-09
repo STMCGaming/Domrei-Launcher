@@ -310,7 +310,8 @@ val initialAccount = bridge.selectedAccount
                         // On Play it needs two things: Java 25 (its exporters) and the pinned
                         // Minecraft version (its prepare imports it). Fetch whichever is missing,
                         // with progress, before the client starts.
-                        val version = targetInstance.mcVersion
+                        val root = HorizonLauncher.ensureRoot(bridge.context)
+                        val version = HorizonLauncher.pinnedVersion(root) ?: targetInstance.mcVersion
                         ui.activeEngineTask = InstanceInstallTask(
                             id = "horizon_prepare_${targetInstance.id}",
                             instanceName = targetInstance.name,
@@ -365,7 +366,7 @@ val initialAccount = bridge.selectedAccount
 
                         // 2. The pinned Minecraft files Horizon's prepare imports.
                         val pinned = File(
-                            HorizonLauncher.ensureRoot(bridge.context),
+                            root,
                             ".local/minecraft/$version/manifest.json",
                         )
                         if (pinned.isFile) {

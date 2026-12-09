@@ -24,6 +24,13 @@ internal object HorizonLauncher {
     /** Where Horizon's own files (prepared resources, logs, the preparer root) live. */
     fun home(context: Context): File = File(context.filesDir, "horizon")
 
+    /** Horizon's pinned Minecraft version, from the bundled `research-lock.json`. */
+    fun pinnedVersion(root: File): String? = runCatching {
+        org.json.JSONObject(File(root, "research-lock.json").readText(Charsets.UTF_8))
+            .getJSONObject("minecraft")
+            .getString("version")
+    }.getOrNull()
+
     fun launch(
         context: Context,
         instance: LauncherInstance,

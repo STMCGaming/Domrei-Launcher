@@ -565,6 +565,8 @@ fun ProgressBar(
             snapshot.statusSubtitle
         task.loaderType == InstanceLoaderType.FABRIC && !task.loaderVersion.isNullOrBlank() ->
             "${task.instanceName} • Fabric ${task.loaderVersion} (${task.mcVersion})"
+        task.loaderType == InstanceLoaderType.HORIZON ->
+            "${task.instanceName} • Horizon (${task.mcVersion})"
         task.isInstanceInstall || (!task.instanceName.isNullOrBlank() && !statusTitle.contains(task.instanceName)) ->
             "${task.instanceName} • ${task.mcVersion}"
         else -> null

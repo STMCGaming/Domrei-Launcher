@@ -5,6 +5,7 @@ import com.domrei.launcher.LauncherInstance
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -368,6 +369,36 @@ class MinecraftInstanceManagerTest {
             patchedJarFile.writeBytes("tampered-jar-bytes".toByteArray())
             val tamperedResult = manager.verifyAndRepairInstance(instance, includeAssets = true) {}
             assertTrue("Expected tampered patched jar to fail offline verification", tamperedResult.isFailure)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun horizonInstancePersistsAndReloadsWithItsLoaderType() {
+        val tempRoot = Files.createTempDirectory("domrei_horizon_persist_test").toFile()
+        try {
+            val manager = MinecraftInstanceManager(tempRoot)
+            val instance = LauncherInstance(
+                id = "inst_horizon_26_3",
+                name = "Horizon 26.3",
+                mcVersion = "26.3",
+                loaderType = InstanceLoaderType.HORIZON,
+                loaderVersion = null,
+                versionJsonPath = "versions/26.3/26.3.json",
+                clientJarPath = "versions/26.3/26.3.jar",
+                assetIndexId = "26.3",
+                mainClass = "net.minecraft.client.main.Main",
+            )
+            manager.saveInstance(instance)
+
+            val reloaded = manager.loadInstances()
+            assertEquals(1, reloaded.size)
+            val horizon = reloaded.first()
+            assertEquals(InstanceLoaderType.HORIZON, horizon.loaderType)
+            assertEquals("Horizon 26.3", horizon.name)
+            assertEquals("26.3", horizon.mcVersion)
+            assertNull("Horizon has no Java mod-loader version", horizon.loaderVersion)
         } finally {
             tempRoot.deleteRecursively()
         }

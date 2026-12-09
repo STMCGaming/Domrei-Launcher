@@ -1171,7 +1171,7 @@ internal fun AddInstanceDialogContent(
                             ),
                         )
 
-                        // Row of [{instance} Vanilla]  [{iconfabric} Fabric]  [Other (Not yet)]
+                        // Row of [{instance} Vanilla]  [{iconfabric} Fabric]  [Horizon]  [Other (Not yet)]
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1422,7 +1422,7 @@ internal fun AddInstanceDialogContent(
                                                                     mcVersion = version,
                                                                 )
                                                             } else {
-                                                                instanceNameInput = context.getString(R.string.instance_vanilla_format, version)
+                                                                instanceNameInput = context.getString(step.loaderType.defaultNameFormatRes, version)
                                                                 currentStep = AddInstanceStep.EnterInstanceName(
                                                                     loaderType = step.loaderType,
                                                                     mcVersion = version,
@@ -1478,7 +1478,7 @@ internal fun AddInstanceDialogContent(
                                             mcVersion = selectedMcVersion,
                                         )
                                     } else {
-                                        instanceNameInput = context.getString(R.string.instance_vanilla_format, selectedMcVersion)
+                                        instanceNameInput = context.getString(step.loaderType.defaultNameFormatRes, selectedMcVersion)
                                         currentStep = AddInstanceStep.EnterInstanceName(
                                             loaderType = step.loaderType,
                                             mcVersion = selectedMcVersion,

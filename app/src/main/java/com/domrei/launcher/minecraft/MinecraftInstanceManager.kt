@@ -714,7 +714,11 @@ class MinecraftInstanceManager(
                     files = stages.toList(),
                     isComplete = isComplete,
                     errorMessage = errorMsg,
-                    statusSubtitle = if (isFabric) "Fabric $loaderVersion • $mcVersion" else "Vanilla • $mcVersion",
+                    statusSubtitle = when {
+                        isFabric -> "Fabric $loaderVersion • $mcVersion"
+                        loaderType == InstanceLoaderType.HORIZON -> "Horizon • $mcVersion"
+                        else -> "Vanilla • $mcVersion"
+                    },
                     hasTransferMetrics = true,
                 ),
             )

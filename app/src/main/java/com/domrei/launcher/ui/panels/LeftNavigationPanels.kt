@@ -421,6 +421,8 @@ internal fun InstancesPanelContent(
                     val instanceName = instance.name
                     val subtitle = if (instance.loaderType == InstanceLoaderType.FABRIC && !instance.loaderVersion.isNullOrBlank()) {
                         stringResource(R.string.instance_subtitle_fabric, instance.mcVersion, instance.loaderVersion)
+                    } else if (instance.loaderType == InstanceLoaderType.HORIZON) {
+                        stringResource(R.string.instance_subtitle_horizon, instance.mcVersion)
                     } else {
                         stringResource(R.string.instance_subtitle_vanilla, instance.mcVersion)
                     }

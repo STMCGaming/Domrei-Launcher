@@ -1,0 +1,106 @@
+package com.domrei.launcher
+
+import android.content.Context
+import android.content.Intent
+import android.system.Os
+import com.domrei.launcher.minecraft.MinecraftInstanceManager
+import java.io.File
+import java.util.zip.ZipInputStream
+
+/**
+ * Starts a Horizon instance: Horizon's Rust client (`libmain.so`) is a `NativeActivity` that runs
+ * in this app's process, so the environment set here is what its `android_main` reads.
+ *
+ * The client takes `--resources`, `--game-dir`, `--home` and `--session-file` on the command line
+ * on desktop; Android starts it without arguments, so [com.domrei.launcher] passes them as the
+ * `HORIZON_*` variables instead. The client prepares its resources from the player's own Minecraft
+ * on first start (`horizon-prepare`, in-process) when [HORIZON_PREPARE_ROOT] and a Java runtime are
+ * present.
+ */
+internal object HorizonLauncher {
+    /** Horizon's pinned Java major (`research-lock.json`); its exporters need that runtime. */
+    const val PINNED_JAVA_MAJOR = 25
+
+    /** Where Horizon's own files (prepared resources, logs, the preparer root) live. */
+    fun home(context: Context): File = File(context.filesDir, "horizon")
+
+    fun launch(
+        context: Context,
+        instance: LauncherInstance,
+        instanceManager: MinecraftInstanceManager,
+        javaHome: String? = null,
+    ) {
+        // The client links AAudio, which exists only from Android 8.0 (API 26).
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            android.widget.Toast.makeText(
+                context,
+                R.string.horizon_requires_android_8,
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val home = home(context)
+        val resources = File(home, "resources")
+        val root = ensureRoot(context)
+        val logs = File(home, "logs")
+        val gameDir = instanceManager.gameDirFor(instance.id)
+        listOf(home, resources, logs, gameDir).forEach { it.mkdirs() }
+
+        // The client's launch options (`--resources`, `--game-dir`, `--home`).
+        setEnv("HORIZON_RESOURCES", resources.absolutePath)
+        setEnv("HORIZON_GAME_DIR", gameDir.absolutePath)
+        setEnv("HORIZON_HOME", logs.absolutePath)
+        // horizon-prepare's inputs: the bundled root and the player's own Minecraft, which the
+        // launcher lays out like the official launcher (versions/, libraries/, assets/).
+        setEnv("HORIZON_PREPARE_ROOT", root.absolutePath)
+        setEnv("HORIZON_MINECRAFT_DIR", instanceManager.rootDir.absolutePath)
+        if (!javaHome.isNullOrBlank()) {
+            setEnv("HORIZON_JAVA_HOME", javaHome)
+        }
+
+        val intent = Intent().apply {
+            setClassName(context.packageName, "android.app.NativeActivity")
+        }
+        context.startActivityNoTransition(
+            intent = intent,
+            extraFlags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION,
+        )
+    }
+
+    private fun setEnv(key: String, value: String) {
+        // android.system.Os.setenv is API 21+; minSdk is 24.
+        runCatching { Os.setenv(key, value, true) }
+    }
+
+    /**
+     * The preparer's root: `research-lock.json` and the exporter sources, extracted from the
+     * `horizon-root.zip` asset the build stages (see app/build.gradle.kts). Extracted once, beside
+     * the app's files, where the client's in-process `horizon-prepare` reads it.
+     */
+    private fun ensureRoot(context: Context): File {
+        val root = File(home(context), "root")
+        if (File(root, "research-lock.json").isFile) return root
+        root.mkdirs()
+        runCatching {
+            context.assets.open("horizon-root.zip").use { input ->
+                ZipInputStream(input).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val target = File(root, entry.name)
+                        // Never write outside the root (a malicious or malformed zip).
+                        if (target.canonicalPath.startsWith(root.canonicalPath + File.separator)) {
+                            if (entry.isDirectory) {
+                                target.mkdirs()
+                            } else {
+                                target.parentFile?.mkdirs()
+                                target.outputStream().use { zip.copyTo(it) }
+                            }
+                        }
+                        entry = zip.nextEntry
+                    }
+                }
+            }
+        }
+        return root
+    }
+}

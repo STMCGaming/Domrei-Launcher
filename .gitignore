@@ -17,3 +17,7 @@ app/build
 skinview/build
 game-engine/build
 **/build/
+
+# Generated: Horizon native client and its preparer root (see app/build.gradle.kts)
+app/src/main/jniLibs/arm64-v8a/libmain.so
+app/src/main/assets/horizon-root.zip

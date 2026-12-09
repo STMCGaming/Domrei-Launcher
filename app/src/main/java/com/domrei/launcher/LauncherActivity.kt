@@ -2329,6 +2329,14 @@ internal fun LauncherScreenBody(
                             ui.transitionLabelTitle = ""
                             ui.activeEngineLaunchJob?.cancel()
                             ui.activeEngineLaunchJob = bridge.coroutineScope.launch {
+                                // Horizon's exporters need its pinned Java (25), from the
+                                // launcher's installed runtimes; null lets it try JAVA_HOME/PATH.
+                                val horizonJavaHome = javaState.installedRuntimes
+                                    .entries
+                                    .firstOrNull { it.key.major == HorizonLauncher.PINNED_JAVA_MAJOR }
+                                    ?.value
+                                    ?.execHomeDir
+                                    ?.absolutePath
                                 executePlayLaunch(
                                     targetInstance = targetInstance,
                                     ui = ui,
@@ -2349,6 +2357,7 @@ internal fun LauncherScreenBody(
                                     useSurfaceViewRendering = displayState.useSurfaceViewRendering,
                                     sustainedPerformanceMode = displayState.sustainedPerformanceMode,
                                     surfaceVsync = displayState.surfaceVsync,
+                                    javaHome = horizonJavaHome,
                                 )
                             }
                         }
@@ -2585,10 +2594,12 @@ internal fun LauncherScreenBody(
                 ui.activeDialog = null
             },
             onInstallInstance = { loaderType, mcVersion, loaderVersion, enteredName ->
-                val fallbackName = if (loaderType == InstanceLoaderType.FABRIC && loaderVersion != null) {
-                    bridge.context.getString(R.string.instance_fabric_format, mcVersion, loaderVersion)
-                } else {
-                    bridge.context.getString(R.string.instance_vanilla_format, mcVersion)
+                val fallbackName = when {
+                    loaderType == InstanceLoaderType.FABRIC && loaderVersion != null ->
+                        bridge.context.getString(R.string.instance_fabric_format, mcVersion, loaderVersion)
+                    loaderType == InstanceLoaderType.HORIZON ->
+                        bridge.context.getString(R.string.instance_horizon_format, mcVersion)
+                    else -> bridge.context.getString(R.string.instance_vanilla_format, mcVersion)
                 }
                 val instanceName = enteredName.trim().ifEmpty { fallbackName }
                 ui.isProgressBarExpanded = false

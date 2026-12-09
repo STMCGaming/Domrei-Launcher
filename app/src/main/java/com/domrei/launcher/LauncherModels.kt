@@ -158,7 +158,21 @@ enum class InstanceLoaderType(
 ) {
     VANILLA(R.string.instance_type_vanilla, R.drawable.ic_instances, true),
     FABRIC(R.string.instance_type_fabric, R.drawable.ic_fabric, true, keepOriginalIconColor = true),
-    OTHER(R.string.instance_type_other_not_yet, R.drawable.ic_settings, false),
+    HORIZON(R.string.instance_type_horizon, R.drawable.ic_horizon, true),
+    OTHER(R.string.instance_type_other_not_yet, R.drawable.ic_settings, false);
+
+    /**
+     * Default instance-name format used when the add-instance flow reaches the name step
+     * without a loader version (the vanilla and Horizon paths). Fabric picks its own format
+     * from the selected loader version instead.
+     */
+    @get:StringRes
+    val defaultNameFormatRes: Int
+        get() = when (this) {
+            FABRIC -> R.string.instance_fabric_short_format
+            HORIZON -> R.string.instance_horizon_format
+            else -> R.string.instance_vanilla_format
+        }
 }
 
 /**

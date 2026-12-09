@@ -275,6 +275,7 @@ internal suspend fun executePlayLaunch(
     useSurfaceViewRendering: Boolean,
     sustainedPerformanceMode: Boolean,
     surfaceVsync: Boolean,
+    javaHome: String?,
 ) {
 val initialAccount = bridge.selectedAccount
                 val accountToVerify = initialAccount?.takeIf {
@@ -298,6 +299,30 @@ val initialAccount = bridge.selectedAccount
                 var lastEngineStage = PreLaunchStage.PREPARE_RUNTIME
 
                 try {
+                    // Horizon is a separate native Rust engine, not a Java mod loader, so it does
+                    // not go through the Java launch path below. Its Android build does not exist
+                    // yet, so fail clearly here rather than silently launching vanilla instead.
+                    // TODO(horizon-android): route Horizon instances to the native engine once its
+                    // Android target ships.
+                    if (targetInstance.loaderType == InstanceLoaderType.HORIZON) {
+                        // Horizon is a separate native Rust engine, started as its own Activity
+                        // (HorizonLauncher) rather than the Java game engine. It runs in this
+                        // process, so the environment the launcher sets is what the client's
+                        // android_main reads, and it prepares its resources from the player's own
+                        // Minecraft on first start.
+                        ui.isPlayTransitionActive = false
+                        ui.gameActivityStartedForTransition = false
+                        ui.launchingInstanceName = ""
+                        ui.playLaunchExpand.snapTo(0f)
+                        HorizonLauncher.launch(
+                            context = bridge.context,
+                            instance = targetInstance,
+                            instanceManager = bridge.instanceManager,
+                            javaHome = javaHome,
+                        )
+                        return
+                    }
+
                     ui.activeEngineTask = InstanceInstallTask(
                         id = "launch_${targetInstance.id}_${System.currentTimeMillis()}",
                         instanceName = targetInstance.name,
@@ -517,7 +542,11 @@ val initialAccount = bridge.selectedAccount
                     val request = GameLaunchRequest(
                         instanceName = targetInstance.name,
                         minecraftVersion = targetInstance.mcVersion,
-                        loaderType = if (targetInstance.loaderType == InstanceLoaderType.FABRIC) "Fabric" else "Vanilla",
+                        loaderType = when (targetInstance.loaderType) {
+                            InstanceLoaderType.FABRIC -> "Fabric"
+                            InstanceLoaderType.HORIZON -> "Horizon"
+                            else -> "Vanilla"
+                        },
                         loaderVersion = targetInstance.loaderVersion,
                         minecraftRootDir = bridge.instanceManager.rootDir,
                         instanceGameDir = bridge.instanceManager.gameDirFor(targetInstance.id),

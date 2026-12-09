@@ -73,3 +73,47 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 }
+
+// Stage Horizon's native client (`libmain.so`) into the app's jniLibs, so the `NativeActivity`
+// in the manifest can load it. Point `-PhorizonDir=/path/to/horizon` (or set HORIZON_DIR) at a
+// Horizon checkout whose `target/aarch64-linux-android/<variant>/libmain.so` exists; the task is a
+// no-op when it is absent, so the launcher still builds without Horizon checked out.
+val horizonDir: String? =
+    (findProperty("horizonDir") as String?) ?: System.getenv("HORIZON_DIR")
+val horizonVariant: String = (findProperty("horizonVariant") as String?) ?: "debug"
+
+val stageHorizonNativeLib = tasks.register<Copy>("stageHorizonNativeLib") {
+    val source = horizonDir?.let { file("$it/target/aarch64-linux-android/$horizonVariant/libmain.so") }
+    onlyIf { source?.isFile == true }
+    if (source != null) {
+        from(source)
+        into(layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a"))
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(stageHorizonNativeLib)
+}
+
+// Stage the preparer's *root* (`horizon-prepare` reads `research-lock.json` and the exporter Java
+// sources from here) as a single asset zip. `HorizonLauncher` extracts it beside the app's files,
+// where the client's in-process preparation reads it. Shares the `horizonDir` property; no-op when
+// it is unset or the root files are absent.
+val stageHorizonRoot = tasks.register<Zip>("stageHorizonRoot") {
+    val dir = horizonDir?.let { file(it) }
+    onlyIf { dir != null && file(dir).resolve("research-lock.json").isFile }
+    if (dir != null) {
+        from(dir.resolve("research-lock.json"))
+        from(dir.resolve("mods/horizon/src/test/java/dev/horizonlab/parity")) {
+            into("mods/horizon/src/test/java/dev/horizonlab/parity")
+        }
+        val exporters = dir.resolve("exporters")
+        if (exporters.isDirectory) {
+            from(exporters) { into("exporters") }
+        }
+        archiveFileName.set("horizon-root.zip")
+        destinationDirectory.set(layout.projectDirectory.dir("src/main/assets"))
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(stageHorizonRoot)
+}

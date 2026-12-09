@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Rising sun above the horizon line -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.5,8.5 A3.5,3.5 0 1,1 15.5,8.5 A3.5,3.5 0 1,1 8.5,8.5 Z" />
+    <!-- Sun rays -->
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M11.1,1.8 H12.9 V4.4 H11.1 Z M4.7,5.4 L5.9,4.2 L7.8,6.1 L6.6,7.3 Z M17.4,6.1 L19.3,4.2 L20.5,5.4 L18.6,7.3 Z" />
+    <!-- Horizon line -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2,15 H22 V17.2 H2 Z" />
+    <!-- Ground band -->
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M5,19 H19 V21 H5 Z" />
+</vector>

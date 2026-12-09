@@ -13,7 +13,9 @@ android {
     defaultConfig {
         applicationId = "com.domrei.launcher"
         minSdk = 24
-        targetSdk = 35
+        // Fork: targetSdk 28 lets Horizon's prepare exec the JRE from app data (W^X blocks that at
+        // 29+). The Java engine keeps using JLI_Launch in-process regardless.
+        targetSdk = 28
         versionCode = 1
         versionName = "1.0"
 
@@ -109,6 +111,11 @@ val stageHorizonRoot = tasks.register<Zip>("stageHorizonRoot") {
         val exporters = dir.resolve("exporters")
         if (exporters.isDirectory) {
             from(exporters) { into("exporters") }
+        }
+        // Extra preparer-root files kept in the Horizon checkout (e.g. the pinned 26.3 manifest).
+        val extra = dir.resolve("packaging/android/prepare-root-extra")
+        if (extra.isDirectory) {
+            from(extra)
         }
         archiveFileName.set("horizon-root.zip")
         destinationDirectory.set(layout.projectDirectory.dir("src/main/assets"))

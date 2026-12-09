@@ -57,6 +57,12 @@ internal object HorizonLauncher {
         if (!javaHome.isNullOrBlank()) {
             setEnv("HORIZON_JAVA_HOME", javaHome)
         }
+        // The JRE's `java` links libc++_shared.so (in the app's native lib dir) with no rpath.
+        val libraryPath = buildList {
+            if (!javaHome.isNullOrBlank()) add(File(javaHome, "lib").absolutePath)
+            add(context.applicationInfo.nativeLibraryDir)
+        }.joinToString(":")
+        setEnv("LD_LIBRARY_PATH", libraryPath)
 
         val intent = Intent().apply {
             setClassName(context.packageName, "android.app.NativeActivity")

@@ -12,6 +12,7 @@ import com.domrei.gameengine.runtime.JavaRuntimeVersion
 import com.domrei.launcher.minecraft.DownloadFileItem
 import com.domrei.launcher.minecraft.DownloadStageStatus
 import com.domrei.launcher.minecraft.InstallProgressSnapshot
+import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -305,11 +306,61 @@ val initialAccount = bridge.selectedAccount
                     // TODO(horizon-android): route Horizon instances to the native engine once its
                     // Android target ships.
                     if (targetInstance.loaderType == InstanceLoaderType.HORIZON) {
-                        // Horizon is a separate native Rust engine, started as its own Activity
-                        // (HorizonLauncher) rather than the Java game engine. It runs in this
-                        // process, so the environment the launcher sets is what the client's
-                        // android_main reads, and it prepares its resources from the player's own
-                        // Minecraft on first start.
+                        // Horizon runs as its own native Activity (HorizonLauncher) in this process.
+                        // Its prepare imports the pinned Minecraft version from the shared folder;
+                        // when those files aren't there yet, download them first (the pinned
+                        // manifest is bundled with the preparer root, so the import matches).
+                        val version = targetInstance.mcVersion
+                        val pinned = File(
+                            HorizonLauncher.ensureRoot(bridge.context),
+                            ".local/minecraft/$version/manifest.json",
+                        )
+                        if (pinned.isFile) {
+                            ui.activeEngineTask = InstanceInstallTask(
+                                id = "horizon_base_${targetInstance.id}",
+                                instanceName = targetInstance.name,
+                                loaderType = targetInstance.loaderType,
+                                mcVersion = version,
+                                loaderVersion = targetInstance.loaderVersion,
+                                isInstanceInstall = false,
+                                customStatusTitle = "Preparing Horizon $version",
+                            )
+                            val provision = HorizonBaseProvisioner.ensure(
+                                rootDir = bridge.instanceManager.rootDir,
+                                pinnedManifest = pinned,
+                                version = version,
+                                onProgress = { detail ->
+                                    ui.engineSnapshot = InstallProgressSnapshot(
+                                        progress = 0f,
+                                        currentFileName = detail,
+                                        downloadedMb = 0f,
+                                        totalMb = 1f,
+                                        speedMbPerSec = 0f,
+                                        files = emptyList(),
+                                        isComplete = false,
+                                        statusTitle = "Preparing Horizon $version",
+                                        statusSubtitle = detail,
+                                    )
+                                },
+                            )
+                            if (provision.isFailure) {
+                                val error = provision.exceptionOrNull()?.message ?: "download failed"
+                                ui.engineSnapshot = InstallProgressSnapshot(
+                                    progress = 0f,
+                                    currentFileName = error,
+                                    downloadedMb = 0f,
+                                    totalMb = 1f,
+                                    speedMbPerSec = 0f,
+                                    files = emptyList(),
+                                    isComplete = false,
+                                    statusTitle = targetInstance.name,
+                                    statusSubtitle = error,
+                                    errorMessage = error,
+                                )
+                                delay(2600L)
+                                return
+                            }
+                        }
                         ui.isPlayTransitionActive = false
                         ui.gameActivityStartedForTransition = false
                         ui.launchingInstanceName = ""

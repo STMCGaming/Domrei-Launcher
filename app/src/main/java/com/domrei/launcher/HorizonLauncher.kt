@@ -54,6 +54,8 @@ internal object HorizonLauncher {
         // launcher lays out like the official launcher (versions/, libraries/, assets/).
         setEnv("HORIZON_PREPARE_ROOT", root.absolutePath)
         setEnv("HORIZON_MINECRAFT_DIR", instanceManager.rootDir.absolutePath)
+        val serverJar = File(instanceManager.rootDir, "horizon-server-${instance.mcVersion}.jar")
+        if (serverJar.isFile) setEnv("HORIZON_SERVER_JAR", serverJar.absolutePath)
         if (!javaHome.isNullOrBlank()) {
             setEnv("HORIZON_JAVA_HOME", javaHome)
         }
@@ -83,7 +85,7 @@ internal object HorizonLauncher {
      * `horizon-root.zip` asset the build stages (see app/build.gradle.kts). Extracted once, beside
      * the app's files, where the client's in-process `horizon-prepare` reads it.
      */
-    private fun ensureRoot(context: Context): File {
+    internal fun ensureRoot(context: Context): File {
         val root = File(home(context), "root")
         if (File(root, "research-lock.json").isFile) return root
         root.mkdirs()

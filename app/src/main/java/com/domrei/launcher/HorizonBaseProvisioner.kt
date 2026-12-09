@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 /**
  * Makes sure the pinned Minecraft files Horizon's prepare imports are on disk, downloading only
@@ -32,7 +33,7 @@ internal object HorizonBaseProvisioner {
 
             downloads.optJSONObject("client")?.let { client ->
                 val jar = File(rootDir, "versions/$version/$version.jar")
-                if (!jar.isFile) {
+                if (!matches(jar, client.optString("sha1"))) {
                     onProgress("Minecraft $version client")
                     download(client.optString("url"), jar)
                 }
@@ -40,7 +41,7 @@ internal object HorizonBaseProvisioner {
 
             downloads.optJSONObject("server")?.let { server ->
                 val jar = File(rootDir, "horizon-server-$version.jar")
-                if (!jar.isFile) {
+                if (!matches(jar, server.optString("sha1"))) {
                     onProgress("Minecraft $version server")
                     download(server.optString("url"), jar)
                 }
@@ -57,7 +58,7 @@ internal object HorizonBaseProvisioner {
                     val url = artifact.optString("url")
                     if (path.isBlank() || url.isBlank()) continue
                     val target = File(rootDir, "libraries/$path")
-                    if (target.isFile) continue
+                    if (matches(target, artifact.optString("sha1"))) continue
                     onProgress(path)
                     download(url, target)
                 }
@@ -68,7 +69,7 @@ internal object HorizonBaseProvisioner {
                 val url = index.optString("url")
                 if (id.isNotBlank() && url.isNotBlank()) {
                     val target = File(rootDir, "assets/indexes/$id.json")
-                    if (!target.isFile) {
+                    if (!matches(target, index.optString("sha1"))) {
                         onProgress("asset index $id")
                         download(url, target)
                     }
@@ -76,6 +77,22 @@ internal object HorizonBaseProvisioner {
             }
             Unit
         }
+    }
+
+    /** Whether [file] exists and its SHA-1 equals [expected] (case-insensitive). */
+    private fun matches(file: File, expected: String?): Boolean {
+        if (!file.isFile || expected.isNullOrBlank()) return false
+        val digest = MessageDigest.getInstance("SHA-1")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(1 shl 16)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+            .equals(expected, ignoreCase = true)
     }
 
     private fun download(url: String, target: File) {

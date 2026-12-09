@@ -57,7 +57,7 @@
              launcher's own process, so the environment the launcher sets before starting it
              (HORIZON_RESOURCES, HORIZON_GAME_DIR, ...) is seen by the client's android_main. -->
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".HorizonActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|uiMode"
             android:screenOrientation="sensorLandscape"

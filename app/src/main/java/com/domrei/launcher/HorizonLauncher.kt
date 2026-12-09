@@ -73,8 +73,12 @@ internal object HorizonLauncher {
         }.joinToString(":")
         setEnv("LD_LIBRARY_PATH", libraryPath)
 
+        // NativeActivity's glue thread is spawned from RUST_MIN_STACK; without this it gets Rust's
+        // default 2 MiB, too small for the guest (and JNI's stack check then fails on audio).
+        setEnv("RUST_MIN_STACK", (160L * 1024 * 1024).toString())
+
         val intent = Intent().apply {
-            setClassName(context.packageName, "android.app.NativeActivity")
+            setClassName(context.packageName, HorizonActivity::class.java.name)
         }
         context.startActivityNoTransition(
             intent = intent,

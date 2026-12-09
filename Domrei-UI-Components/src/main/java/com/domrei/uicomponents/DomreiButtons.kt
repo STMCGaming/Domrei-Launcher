@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -21,6 +23,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -134,21 +139,25 @@ fun DomreiButton(
     val shapes = DomreiUiTheme.shapes
     val style = resolveButtonStyle(variant = variant, enabled = enabled, colors = colors)
 
-    val bgColor by animateColorAsState(style.background, tween(160), label = "domreiBtnBg")
-    val borderColor by animateColorAsState(style.border, tween(160), label = "domreiBtnBorder")
+    val bgColorState = animateColorAsState(style.background, tween(160), label = "domreiBtnBg")
+    val borderColorState = animateColorAsState(style.border, tween(160), label = "domreiBtnBorder")
     val fgColor by animateColorAsState(style.foreground, tween(160), label = "domreiBtnFg")
 
     CompositionLocalProvider(LocalContentColor provides fgColor) {
         Row(
             modifier = modifier
+                .heightIn(min = 38.dp)
                 .domreiPressClickable(
                     enabled = enabled,
                     pressScale = 0.94f,
+                    role = Role.Button,
                     onClick = onClick,
                 )
-                .clip(shapes.control)
-                .background(bgColor)
-                .border(1.dp, borderColor, shapes.control)
+                .domreiSurface(
+                    shape = shapes.control,
+                    backgroundColor = bgColorState,
+                    borderColor = borderColorState,
+                )
                 .padding(contentPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(contentSpacing, Alignment.CenterHorizontally),
@@ -185,31 +194,44 @@ fun DomreiIconButton(
     variant: DomreiButtonVariant = DomreiButtonVariant.SECONDARY,
     enabled: Boolean = true,
     size: Dp = 36.dp,
+    minTouchTarget: Dp = 48.dp,
     icon: @Composable () -> Unit,
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
     val style = resolveButtonStyle(variant = variant, enabled = enabled, colors = colors)
 
-    val bgColor by animateColorAsState(style.background, tween(160), label = "domreiIconBtnBg")
-    val borderColor by animateColorAsState(style.border, tween(160), label = "domreiIconBtnBorder")
+    val bgColorState = animateColorAsState(style.background, tween(160), label = "domreiIconBtnBg")
+    val borderColorState = animateColorAsState(style.border, tween(160), label = "domreiIconBtnBorder")
     val fgColor by animateColorAsState(style.foreground, tween(160), label = "domreiIconBtnFg")
 
     CompositionLocalProvider(LocalContentColor provides fgColor) {
         Box(
             modifier = modifier
-                .size(size)
+                .sizeIn(
+                    minWidth = minTouchTarget.coerceAtLeast(size),
+                    minHeight = minTouchTarget.coerceAtLeast(size),
+                )
                 .domreiPressClickable(
                     enabled = enabled,
                     pressScale = 0.94f,
+                    role = Role.Button,
                     onClick = onClick,
-                )
-                .clip(shapes.control)
-                .background(bgColor)
-                .border(1.dp, borderColor, shapes.control),
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            icon()
+            Box(
+                modifier = Modifier
+                    .size(size)
+                    .domreiSurface(
+                        shape = shapes.control,
+                        backgroundColor = bgColorState,
+                        borderColor = borderColorState,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                icon()
+            }
         }
     }
 }
@@ -280,20 +302,25 @@ fun DomreiChip(
         else -> colors.textSecondary
     }
 
-    val bgColor by animateColorAsState(targetBg, tween(180), label = "domreiChipBg")
-    val borderColor by animateColorAsState(targetBorder, tween(180), label = "domreiChipBorder")
+    val bgColorState = animateColorAsState(targetBg, tween(180), label = "domreiChipBg")
+    val borderColorState = animateColorAsState(targetBorder, tween(180), label = "domreiChipBorder")
     val textColor by animateColorAsState(targetText, tween(180), label = "domreiChipText")
 
     Box(
         modifier = modifier
+            .heightIn(min = 40.dp)
+            .semantics { this.selected = selected }
             .domreiPressClickable(
                 enabled = enabled,
                 pressScale = 0.96f,
+                role = Role.Button,
                 onClick = onClick,
             )
-            .clip(shapes.control)
-            .background(bgColor)
-            .border(1.dp, borderColor, shapes.control)
+            .domreiSurface(
+                shape = shapes.control,
+                backgroundColor = bgColorState,
+                borderColor = borderColorState,
+            )
             .padding(horizontal = 12.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {

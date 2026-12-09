@@ -158,12 +158,12 @@ class VulkanDriverManagerTest {
                 libraryDirs = listOf(fakeJvm.parentFile!!),
                 releaseVersionTag = "2",
             )
-            val zinkSo = File(tempRoot, "renderers/opengles3_desktopgl_zink_kopper/arm64-v8a/libglxshim.so").apply {
+            val zinkSo = File(tempRoot, "renderers/vulkan_zink/arm64-v8a/libEGL_mesa.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1))
             }
             val renderer = PreparedRenderer(
-                type = RendererType.KOPPER_ZINK,
+                type = RendererType.ZINK,
                 nativeLibFile = zinkSo,
                 nativeLibDir = zinkSo.parentFile!!,
                 configFile = null,

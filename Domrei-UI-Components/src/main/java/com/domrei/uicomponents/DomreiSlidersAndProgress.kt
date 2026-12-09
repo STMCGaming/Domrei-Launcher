@@ -8,6 +8,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -18,22 +19,34 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -87,16 +100,32 @@ fun DomreiSlider(
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentRange by rememberUpdatedState(valueRange)
     val currentSteps by rememberUpdatedState(steps)
-    val fillBrush = if (enabled) {
-        Brush.horizontalGradient(listOf(colors.accent, colors.accentSecondary))
-    } else {
-        Brush.horizontalGradient(listOf(colors.textDisabled, colors.textDisabled))
+    val fillBrush = remember(enabled, colors.accent, colors.accentSecondary, colors.textDisabled) {
+        if (enabled) {
+            Brush.horizontalGradient(listOf(colors.accent, colors.accentSecondary))
+        } else {
+            Brush.horizontalGradient(listOf(colors.textDisabled, colors.textDisabled))
+        }
     }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(26.dp)
+            .heightIn(min = 44.dp)
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = value.coerceIn(valueRange.start, valueRange.endInclusive),
+                    range = valueRange,
+                    steps = steps,
+                )
+                if (enabled) {
+                    setProgress { targetValue ->
+                        val clamped = targetValue.coerceIn(valueRange.start, valueRange.endInclusive)
+                        currentOnValueChange(clamped)
+                        true
+                    }
+                }
+            }
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
@@ -155,7 +184,7 @@ fun DomreiSlider(
     }
 }
 
-/** Labeled [DomreiSlider] with right-aligned accent value text matching launcher settings rows. */
+/** Labeled [DomreiSlider] with right-aligned accent value text and optional description matching launcher settings rows. */
 @Composable
 fun DomreiLabeledSlider(
     title: String,
@@ -163,6 +192,7 @@ fun DomreiLabeledSlider(
     value: Float,
     onValueChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
     steps: Int = 0,
     enabled: Boolean = true,
@@ -186,14 +216,26 @@ fun DomreiLabeledSlider(
                 ),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = valueLabel,
                 color = if (enabled) colors.accent else colors.textDisabled,
                 style = MaterialTheme.typography.titleSmall.copy(
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
                 ),
+            )
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                color = if (enabled) colors.textSubtle else colors.textDisabled,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         DomreiSlider(
@@ -219,7 +261,9 @@ fun DomreiProgressBar(
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
-    val gradientBrush = Brush.horizontalGradient(listOf(colors.accent, colors.accentSecondary))
+    val gradientBrush = remember(colors.accent, colors.accentSecondary) {
+        Brush.horizontalGradient(listOf(colors.accent, colors.accentSecondary))
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -240,21 +284,24 @@ fun DomreiProgressBar(
                     ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 if (showPercent && progress != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "${(progress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
                         color = colors.accent,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
                         ),
                     )
                 }
             }
         }
 
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(6.dp)
@@ -263,21 +310,25 @@ fun DomreiProgressBar(
             contentAlignment = Alignment.CenterStart,
         ) {
             if (progress != null) {
-                val animatedFraction by animateFloatAsState(
+                val animatedFractionState = animateFloatAsState(
                     targetValue = progress.coerceIn(0f, 1f),
                     animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                     label = "domreiProgressFraction",
                 )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(animatedFraction)
-                        .fillMaxHeight()
-                        .clip(shapes.badge)
-                        .background(gradientBrush),
-                )
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width * animatedFractionState.value
+                    if (w > 0f) {
+                        val radius = size.height * 0.5f
+                        drawRoundRect(
+                            brush = gradientBrush,
+                            size = Size(w, size.height),
+                            cornerRadius = CornerRadius(radius, radius),
+                        )
+                    }
+                }
             } else {
                 val transition = rememberInfiniteTransition(label = "domreiIndeterminateProgress")
-                val sweep by transition.animateFloat(
+                val sweepState = transition.animateFloat(
                     initialValue = -0.35f,
                     targetValue = 1.0f,
                     animationSpec = infiniteRepeatable(
@@ -286,17 +337,17 @@ fun DomreiProgressBar(
                     ),
                     label = "domreiProgressSweep",
                 )
-                val barWidth = maxWidth * 0.35f
-                val offsetPx = with(LocalDensity.current) {
-                    (maxWidth * sweep).toPx()
-                }.roundToInt()
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(x = offsetPx, y = 0) }
-                        .size(width = barWidth, height = 6.dp)
-                        .clip(shapes.badge)
-                        .background(gradientBrush),
-                )
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val barWidth = size.width * 0.35f
+                    val left = size.width * sweepState.value
+                    val radius = size.height * 0.5f
+                    drawRoundRect(
+                        brush = gradientBrush,
+                        topLeft = Offset(left, 0f),
+                        size = Size(barWidth, size.height),
+                        cornerRadius = CornerRadius(radius, radius),
+                    )
+                }
             }
         }
     }

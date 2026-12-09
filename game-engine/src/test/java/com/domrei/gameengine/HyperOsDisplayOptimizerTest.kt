@@ -42,6 +42,12 @@ class HyperOsDisplayOptimizerTest {
         // When active resolution is FHD+, pick 144Hz FHD+
         val selectedForFhd = HyperOsDisplayOptimizer.selectBestRefreshRateMode(allModes, fhd60)
         assertEquals(fhd144, selectedForFhd)
+
+        // A 60 FPS-capped game should stay on a 60Hz mode instead of forcing 144Hz.
+        val selectedForCap60 = HyperOsDisplayOptimizer.selectBestRefreshRateMode(allModes, fhd60, targetFps = 60)
+        assertEquals(fhd60, selectedForCap60)
+        val selectedForCap120 = HyperOsDisplayOptimizer.selectBestRefreshRateMode(allModes, fhd60, targetFps = 120)
+        assertEquals(fhd120, selectedForCap120)
     }
 
     @Test
@@ -49,6 +55,14 @@ class HyperOsDisplayOptimizerTest {
         assertEquals(8_333_333L, HyperOsDisplayOptimizer.computeTargetFrameDurationNanos(120f))
         assertEquals(6_944_444L, HyperOsDisplayOptimizer.computeTargetFrameDurationNanos(144f))
         assertEquals(16_666_666L, HyperOsDisplayOptimizer.computeTargetFrameDurationNanos(0f))
+        assertEquals(3_333_333L, HyperOsDisplayOptimizer.computeAdpfTargetDurationNanos(60f, surfaceVsync = false))
+        assertEquals(8_333_333L, HyperOsDisplayOptimizer.computeAdpfTargetDurationNanos(120f, surfaceVsync = true))
+
+        // SurfaceFlinger must be told the renderer's real cap, not always the panel's peak rate.
+        assertEquals(60f, HyperOsDisplayOptimizer.computeSurfaceFrameRateHint(120f, surfaceVsync = false, targetFps = 60))
+        assertEquals(60f, HyperOsDisplayOptimizer.computeSurfaceFrameRateHint(120f, surfaceVsync = true, targetFps = 60))
+        assertEquals(60f, HyperOsDisplayOptimizer.computeSurfaceFrameRateHint(60f, surfaceVsync = false, targetFps = 144))
+        assertEquals(0f, HyperOsDisplayOptimizer.computeSurfaceFrameRateHint(0f, surfaceVsync = false, targetFps = 60))
 
         // Fullscreen landscape scaling preserves aspect ratio
         assertEquals(
@@ -112,12 +126,12 @@ class HyperOsDisplayOptimizerTest {
                 libraryDirs = listOf(fakeJvm.parentFile!!),
                 releaseVersionTag = "2",
             )
-            val rendererSo = File(tempRoot, "renderers/opengles3_mg/arm64-v8a/libmobileglues.so").apply {
+            val rendererSo = File(tempRoot, "renderers/opengles3_ltw/arm64-v8a/libltw.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1, 2))
             }
             val renderer = PreparedRenderer(
-                type = RendererType.MOBILE_GLUES,
+                type = RendererType.LTW,
                 nativeLibFile = rendererSo,
                 nativeLibDir = rendererSo.parentFile!!,
                 configFile = null,

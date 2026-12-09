@@ -2,6 +2,7 @@ package com.domrei.gameengine.runtime
 
 import android.content.Context
 import android.os.Build
+import android.system.Os
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -18,7 +19,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.file.Files
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 
@@ -143,10 +143,7 @@ data class InstalledJavaRuntime(
     val libJvmSo: File?,
     val libraryDirs: List<File>,
     val releaseVersionTag: String
-) {
-    val ldLibraryPath: String
-        get() = libraryDirs.joinToString(File.pathSeparator) { it.absolutePath }
-}
+)
 
 /**
  * Clean-room OpenJDK Runtime Manager that downloads, extracts, and verifies
@@ -201,11 +198,12 @@ class JdkManager(
     ): InstalledJavaRuntime? {
         val storageDir = getRuntimeStorageDir(version)
         val execDir = getRuntimeExecDir(version)
-        val activeHome = when {
+        val rawHome = when {
             File(execDir, "bin/java").isFile -> execDir
             File(storageDir, "bin/java").isFile -> storageDir
             else -> return null
         }
+        val activeHome = runCatching { rawHome.canonicalFile }.getOrElse { rawHome.absoluteFile }
         val markerFile = File(activeHome, INSTALLED_MARKER_FILE).takeIf { it.isFile }
             ?: File(storageDir, INSTALLED_MARKER_FILE).takeIf { it.isFile }
             ?: return null
@@ -213,12 +211,17 @@ class JdkManager(
         val javaBin = File(activeHome, "bin/java")
         if (!javaBin.isFile) return null
 
-        applyExecutablePermissions(activeHome)
-
         val libDirs = resolveLibraryDirectories(activeHome, abi)
         val libJvm = libDirs.map { File(it, "libjvm.so") }.firstOrNull { it.isFile }
         val libJli = libDirs.map { File(it, "libjli.so") }.firstOrNull { it.isFile }
         if (libJvm == null) return null
+
+        // Skip expensive tree walks when binaries/libraries already have read+exec and are read-only.
+        if (!javaBin.canExecute() || javaBin.canWrite() || !libJvm.canExecute() || libJvm.canWrite() ||
+            (libJli != null && (!libJli.canExecute() || libJli.canWrite()))
+        ) {
+            applyExecutablePermissions(activeHome)
+        }
 
         // Verify Java 8 runtime archives are unpacked from Pack200
         if (version == JavaRuntimeVersion.JRE_8) {
@@ -588,18 +591,52 @@ class JdkManager(
 
         for ((linkFile, targetPath) in pendingSymlinks) {
             linkFile.parentFile?.mkdirs()
-            runCatching {
-                if (linkFile.exists() || Files.isSymbolicLink(linkFile.toPath())) {
-                    Files.deleteIfExists(linkFile.toPath())
-                }
-                Files.createSymbolicLink(linkFile.toPath(), File(targetPath).toPath())
-            }.onFailure {
+            createSymbolicLinkCompat(linkFile = linkFile, targetPath = targetPath).onFailure {
                 val resolvedTarget = File(linkFile.parentFile, targetPath)
                 if (resolvedTarget.isFile) {
                     resolvedTarget.copyTo(linkFile, overwrite = true)
                     linkFile.setExecutable(true, false)
                 }
             }
+        }
+    }
+
+    /**
+     * Creates a POSIX symbolic link using Android's `Os.symlink` (API 21+) with reflective
+     * `java.nio.file.Files` fallback for host JVM unit tests so Android Lint remains clean on API 24.
+     */
+    private fun createSymbolicLinkCompat(linkFile: File, targetPath: String): Result<Unit> = runCatching {
+        val osSucceeded = runCatching {
+            runCatching { Os.lstat(linkFile.absolutePath) }.onSuccess {
+                Os.remove(linkFile.absolutePath)
+            }
+            Os.symlink(targetPath, linkFile.absolutePath)
+            true
+        }.getOrDefault(false)
+        if (!osSucceeded) {
+            val filesClass = Class.forName("java.nio.file.Files")
+            val pathClass = Class.forName("java.nio.file.Path")
+            val fileAttributeArrayClass = java.lang.reflect.Array.newInstance(
+                Class.forName("java.nio.file.attribute.FileAttribute"),
+                0,
+            ).javaClass
+            val linkPath = File::class.java.getMethod("toPath").invoke(linkFile)
+            val targetPathObj = File::class.java.getMethod("toPath").invoke(File(targetPath))
+            val isSymLink = filesClass.getMethod("isSymbolicLink", pathClass)
+                .invoke(null, linkPath) as Boolean
+            if (linkFile.exists() || isSymLink) {
+                filesClass.getMethod("deleteIfExists", pathClass).invoke(null, linkPath)
+            }
+            val emptyAttrs = java.lang.reflect.Array.newInstance(
+                Class.forName("java.nio.file.attribute.FileAttribute"),
+                0,
+            )
+            filesClass.getMethod(
+                "createSymbolicLink",
+                pathClass,
+                pathClass,
+                fileAttributeArrayClass,
+            ).invoke(null, linkPath, targetPathObj, emptyAttrs)
         }
     }
 
@@ -756,8 +793,7 @@ class JdkManager(
         packFiles.forEach { it.setWritable(true, true) }
 
         val isAndroid = runCatching {
-            Class.forName("android.os.Build")
-            android.os.Build.VERSION.SDK_INT > 0
+            Build.VERSION::class.java.getField("SDK_INT").getInt(null) > 0
         }.getOrDefault(false)
 
         val candidateUnpackers = buildList {
@@ -815,36 +851,64 @@ class JdkManager(
     }
 
     private fun applyExecutablePermissions(homeDir: File) {
-        File(homeDir, "bin").listFiles()?.forEach { file ->
-            file.setReadable(true, false)
-            file.setExecutable(true, false)
-            file.setWritable(false, false)
+        listOf("bin", "jre/bin").forEach { relBin ->
+            File(homeDir, relBin).listFiles()?.forEach { file ->
+                if (file.isFile && (!file.canRead() || !file.canExecute() || file.canWrite())) {
+                    file.setReadable(true, false)
+                    file.setExecutable(true, false)
+                    file.setWritable(false, false)
+                }
+            }
         }
-        File(homeDir, "lib").walkTopDown().forEach { file ->
-            if (file.isFile && (file.name.endsWith(".so") || file.name == "jexec" || file.name == "jspawnhelper")) {
-                file.setReadable(true, false)
-                file.setExecutable(true, false)
-                file.setWritable(false, false)
+        listOf("lib", "jre/lib").forEach { relLib ->
+            val libRoot = File(homeDir, relLib)
+            if (libRoot.isDirectory) {
+                libRoot.walkTopDown().forEach { file ->
+                    if (file.isFile &&
+                        (file.name.endsWith(".so") || file.name.contains(".so.") || file.name == "jexec" || file.name == "jspawnhelper") &&
+                        (!file.canRead() || !file.canExecute() || file.canWrite())
+                    ) {
+                        file.setReadable(true, false)
+                        file.setExecutable(true, false)
+                        file.setWritable(false, false)
+                    }
+                }
             }
         }
     }
 
-    private fun resolveLibraryDirectories(homeDir: File, abi: RuntimeAbi): List<File> {
+    /**
+     * Resolves and canonicalizes JRE native library directories in priority order (`jli`, `server`/`client`,
+     * arch dirs, then root `lib`/`jre/lib`), keeping only directories that actually contain `.so` binaries so
+     * symlinked/empty paths never slow down `dlopen` or bloat `java.library.path`.
+     */
+    internal fun resolveLibraryDirectories(homeDir: File, abi: RuntimeAbi): List<File> {
         val candidates = listOf(
-            File(homeDir, "lib"),
+            File(homeDir, "lib/jli"),
             File(homeDir, "lib/server"),
             File(homeDir, "lib/client"),
-            File(homeDir, "lib/jli"),
-            File(homeDir, "lib/${abi.jre8ArchDir}"),
+            File(homeDir, "lib/${abi.jre8ArchDir}/jli"),
             File(homeDir, "lib/${abi.jre8ArchDir}/server"),
             File(homeDir, "lib/${abi.jre8ArchDir}/client"),
-            File(homeDir, "lib/${abi.jre8ArchDir}/jli"),
-            File(homeDir, "jre/lib/${abi.jre8ArchDir}"),
+            File(homeDir, "jre/lib/jli"),
+            File(homeDir, "jre/lib/${abi.jre8ArchDir}/jli"),
             File(homeDir, "jre/lib/${abi.jre8ArchDir}/server"),
             File(homeDir, "jre/lib/${abi.jre8ArchDir}/client"),
-            File(homeDir, "jre/lib/${abi.jre8ArchDir}/jli")
+            File(homeDir, "lib"),
+            File(homeDir, "lib/${abi.jre8ArchDir}"),
+            File(homeDir, "jre/lib"),
+            File(homeDir, "jre/lib/${abi.jre8ArchDir}"),
         )
-        return candidates.filter { it.isDirectory }.distinctBy { it.absolutePath }
+        return candidates
+            .asSequence()
+            .filter { dir ->
+                dir.isDirectory && (dir.listFiles()?.any { f ->
+                    f.isFile && (f.name.endsWith(".so") || f.name.contains(".so."))
+                } == true)
+            }
+            .map { dir -> runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile } }
+            .distinctBy { it.path }
+            .toList()
     }
 
     private fun downloadString(url: String): String {

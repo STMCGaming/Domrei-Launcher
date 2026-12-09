@@ -94,23 +94,4 @@ object DefaultSkin {
 
         return Bitmap.createBitmap(px, 64, 64, Bitmap.Config.ARGB_8888)
     }
-
-    /** Creates a simple 64x32 cape with a border. */
-    fun createCape(
-        main: Int = 0xFFB02E26.toInt(),
-        border: Int = 0xFFE8C547.toInt(),
-    ): Bitmap {
-        val px = IntArray(64 * 32)
-        fun rect(x: Int, y: Int, w: Int, h: Int, color: Int) {
-            for (yy in y until y + h) for (xx in x until x + w) px[yy * 64 + xx] = color
-        }
-        // Cape box: u=0, v=0, w=10, h=16, d=1
-        rect(1, 0, 20, 1, main)        // top + bottom
-        rect(0, 1, 22, 16, main)       // sides
-        // border on outer (front region at 1,1 10x16)
-        rect(1, 1, 10, 1, border); rect(1, 16, 10, 1, border)
-        rect(1, 1, 1, 16, border); rect(10, 1, 1, 16, border)
-        rect(5, 6, 2, 6, border); rect(4, 8, 4, 2, border) // emblem
-        return Bitmap.createBitmap(px, 64, 32, Bitmap.Config.ARGB_8888)
-    }
 }

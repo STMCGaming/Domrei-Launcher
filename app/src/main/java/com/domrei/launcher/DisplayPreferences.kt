@@ -1,9 +1,8 @@
 package com.domrei.launcher
 
-import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
+import com.domrei.gameengine.GameDisplayPreferencesStore
 import com.domrei.gameengine.renderer.RendererManager
 import com.domrei.gameengine.renderer.RendererPlugin
 import com.domrei.gameengine.renderer.VulkanDriverInfo
@@ -14,34 +13,54 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 
 /**
- * Persists Display and Renderer settings in SharedPreferences across app restarts:
- * resolution scale, refresh-rate request, system Vulkan driver and game surface mode.
+ * Persists MojoLauncher-aligned Video / Display and Renderer settings in SharedPreferences:
+ * notch cutout override, resolution scaler, sustained performance, alternate surface rendering,
+ * force VSync, ANGLE provider, and Vulkan driver selection.
  */
 class DisplayPreferences(context: Context) {
     private val appContext = context.applicationContext
     private val prefs by lazy {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
+    private val sharedStore by lazy {
+        GameDisplayPreferencesStore(appContext)
+    }
 
     fun loadResolutionScale(): Int {
-        return runCatching {
+        val shared = sharedStore.loadResolutionScale()
+        if (shared != null) {
+            val currentPref = runCatching {
+                prefs.getInt(KEY_RES_SCALE, DEFAULT_RES_SCALE)
+            }.getOrDefault(DEFAULT_RES_SCALE)
+            if (currentPref != shared) {
+                prefs.edit().putInt(KEY_RES_SCALE, shared).apply()
+            }
+            return shared
+        }
+        val legacy = runCatching {
             prefs.getInt(KEY_RES_SCALE, DEFAULT_RES_SCALE)
         }.getOrDefault(DEFAULT_RES_SCALE).coerceIn(25, 100)
+        if (prefs.contains(KEY_RES_SCALE)) {
+            sharedStore.saveResolutionScale(legacy)
+        }
+        return legacy
     }
 
     fun saveResolutionScale(scale: Int) {
+        val clamped = scale.coerceIn(25, 100)
         prefs.edit()
-            .putInt(KEY_RES_SCALE, scale.coerceIn(25, 100))
+            .putInt(KEY_RES_SCALE, clamped)
             .apply()
+        sharedStore.saveResolutionScale(clamped)
     }
 
-    fun resetResolutionScale() {
-        saveResolutionScale(DEFAULT_RES_SCALE)
-    }
+    fun loadIgnoreNotch(): Boolean = loadBoolean(KEY_IGNORE_NOTCH, DEFAULT_IGNORE_NOTCH)
 
-    fun loadRequestMaxRefreshRate(): Boolean = loadBoolean(KEY_MAX_REFRESH_RATE, DEFAULT_MAX_REFRESH_RATE)
+    fun saveIgnoreNotch(value: Boolean) = saveBoolean(KEY_IGNORE_NOTCH, value)
 
-    fun saveRequestMaxRefreshRate(value: Boolean) = saveBoolean(KEY_MAX_REFRESH_RATE, value)
+    fun loadUseAngle(): Boolean = loadBoolean(KEY_USE_ANGLE, DEFAULT_USE_ANGLE)
+
+    fun saveUseAngle(value: Boolean) = saveBoolean(KEY_USE_ANGLE, value)
 
     fun loadUseSystemVulkanDriver(): Boolean = loadBoolean(KEY_SYSTEM_VULKAN, false)
 
@@ -65,7 +84,7 @@ class DisplayPreferences(context: Context) {
     ): Result<RendererPlugin> = withContext(Dispatchers.IO) {
         runCatching {
             val resolver = appContext.contentResolver
-            val displayName = queryDisplayName(resolver, sourceUri) ?: "renderer-plugin.apk"
+            val displayName = resolver.queryDisplayName(sourceUri) ?: "renderer-plugin.apk"
             resolver.openInputStream(sourceUri)?.use { stream ->
                 rendererManager.importPluginFromStream(stream, displayName).getOrThrow()
             } ?: throw IOException("Unable to open selected plugin file")
@@ -78,26 +97,11 @@ class DisplayPreferences(context: Context) {
     ): Result<VulkanDriverInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val resolver = appContext.contentResolver
-            val displayName = queryDisplayName(resolver, sourceUri) ?: "driver.zip"
+            val displayName = resolver.queryDisplayName(sourceUri) ?: "driver.zip"
             resolver.openInputStream(sourceUri)?.use { stream ->
                 vulkanDriverManager.importDriverFromStream(stream, displayName).getOrThrow()
             } ?: throw IOException("Unable to open selected Vulkan driver zip")
         }.onFailure { if (it is CancellationException) throw it }
-    }
-
-    private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
-        runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val name = cursor.getString(idx)
-                        if (!name.isNullOrBlank()) return name
-                    }
-                }
-            }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
     }
 
     private fun loadBoolean(key: String, defaultValue: Boolean): Boolean {
@@ -111,13 +115,15 @@ class DisplayPreferences(context: Context) {
     companion object {
         private const val PREFS_NAME = "domrei_display_preferences"
         private const val KEY_RES_SCALE = "resolution_scale"
-        private const val KEY_MAX_REFRESH_RATE = "request_max_refresh_rate"
+        private const val KEY_IGNORE_NOTCH = "ignore_notch"
+        private const val KEY_USE_ANGLE = "use_angle"
         private const val KEY_SYSTEM_VULKAN = "use_system_vulkan_driver"
         private const val KEY_SURFACE_VIEW = "use_surface_view_rendering"
         private const val KEY_SURFACE_VSYNC = "surface_vsync"
         private const val KEY_SUSTAINED_PERF = "sustained_performance_mode"
         const val DEFAULT_RES_SCALE = 100
-        const val DEFAULT_MAX_REFRESH_RATE = true
+        const val DEFAULT_IGNORE_NOTCH = false
+        const val DEFAULT_USE_ANGLE = false
         const val DEFAULT_SURFACE_VSYNC = false
         const val DEFAULT_SUSTAINED_PERF = false
     }

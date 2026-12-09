@@ -64,10 +64,24 @@ public final class DomreiNativeBridge {
     private static volatile long sFnGl4esGetProcAddress = 0L;
     private static volatile long sFnOsMesaFallbackGetProcAddress = 0L;
     private static volatile boolean sGlFallbackLookupsCached = false;
-    private static volatile boolean sInitialSwapIntervalApplied = false;
+    private static volatile long sLastSwapIntervalCtx = 0L;
     private static volatile long sLastSwapCtx = 0L;
     private static volatile long sLastSwapSurface = 0L;
     private static volatile int sLastCursorGrabbedState = -1;
+    private static volatile int sSurfaceVsyncCached = -1;
+
+    private static volatile boolean sAdpfTried = false;
+    private static long sFnAdpfBindThreadUs = 0L;
+    private static long sFnAdpfUpdateTargetUs = 0L;
+    private static long sFnAdpfReportBeforeSwap = 0L;
+    private static long sFnAdpfMarkPostSwap = 0L;
+    private static long sFnAdpfClose = 0L;
+    private static long sFnNativeWindowSetSwapInterval = 0L;
+    private static long sFnGl4esUpdateMainFbSize = 0L;
+    private static long sFnGl4esRegisterCallback = 0L;
+    private static volatile boolean sAdpfBoundOnThread = false;
+    private static volatile long sLastAdpfTargetNanos = 0L;
+    private static long sSwapFrameCount = 0L;
 
     private static long sEglDisplay = 0L;
     private static long sEglConfig = 0L;
@@ -101,8 +115,11 @@ public final class DomreiNativeBridge {
     private static volatile boolean sOsMesaLockedWindow = false;
     private static long sOsMesaBufferStructPtr = 0L;
 
-    private static MappedByteBuffer sInputMmap = null;
+    private static volatile MappedByteBuffer sInputMmap = null;
     private static int sInputLastReadIdx = 0;
+    private static volatile int sDynamicWindowWidth = 0;
+    private static volatile int sDynamicWindowHeight = 0;
+    private static volatile long sNextMmapProbeNanos = 0L;
 
     private DomreiNativeBridge() {}
 
@@ -162,8 +179,124 @@ public final class DomreiNativeBridge {
     }
 
     private static boolean isSurfaceVsyncEnabled() {
+        int cached = sSurfaceVsyncCached;
+        if (cached >= 0) {
+            return cached == 1;
+        }
         String prop = System.getProperty("domrei.surfaceVsync", System.getenv("DOMREI_SURFACE_VSYNC"));
-        return "1".equals(prop) || "true".equalsIgnoreCase(prop);
+        boolean enabled = "1".equals(prop) || "true".equalsIgnoreCase(prop);
+        sSurfaceVsyncCached = enabled ? 1 : 0;
+        return enabled;
+    }
+
+    private static void ensureAdpfFunctions() {
+        if (sAdpfTried) return;
+        sAdpfTried = true;
+        try {
+            SharedLibrary hookLib = Library.loadNative(DomreiNativeBridge.class, "org.lwjgl.domrei", "libdomrei_vulkan_hook.so");
+            if (hookLib != null) {
+                sFnAdpfBindThreadUs = hookLib.getFunctionAddress("domrei_adpf_bind_render_thread_us");
+                sFnAdpfUpdateTargetUs = hookLib.getFunctionAddress("domrei_adpf_update_target_us");
+                sFnAdpfReportBeforeSwap = hookLib.getFunctionAddress("domrei_adpf_report_before_swap");
+                sFnAdpfMarkPostSwap = hookLib.getFunctionAddress("domrei_adpf_mark_post_swap");
+                sFnAdpfClose = hookLib.getFunctionAddress("domrei_adpf_close");
+                sFnNativeWindowSetSwapInterval = hookLib.getFunctionAddress("domrei_native_window_set_swap_interval");
+                sFnGl4esUpdateMainFbSize = hookLib.getFunctionAddress("domrei_gl4es_update_mainfbsize");
+                sFnGl4esRegisterCallback = hookLib.getFunctionAddress("domrei_gl4es_register_callback");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int readTargetMicrosFromState() {
+        MappedByteBuffer mmap = sInputMmap;
+        if (mmap == null) {
+            ensureInputMmap();
+            mmap = sInputMmap;
+        }
+        if (mmap != null) {
+            try {
+                long targetNs = mmap.getLong(24);
+                if (targetNs >= 2_000_000L && targetNs <= 50_000_000L) {
+                    sLastAdpfTargetNanos = targetNs;
+                    return (int) (targetNs / 1000L);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        float hz = getRefreshRate();
+        int us = Math.round(1_000_000f / hz);
+        return Math.max(2000, Math.min(50000, us));
+    }
+
+    private static void bindAdpfRenderThread() {
+        ensureAdpfFunctions();
+        if (sFnGl4esUpdateMainFbSize != 0L) {
+            try {
+                invokeV(getWindowWidth(), getWindowHeight(), sFnGl4esUpdateMainFbSize);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sFnAdpfBindThreadUs != 0L) {
+            try {
+                int targetUs = readTargetMicrosFromState();
+                invokeI(targetUs, sFnAdpfBindThreadUs);
+                sAdpfBoundOnThread = true;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void registerGl4esMainFbSizeCallback(long setGetMainFbSizeAddr) {
+        if (setGetMainFbSizeAddr == 0L) return;
+        ensureAdpfFunctions();
+        if (sFnGl4esUpdateMainFbSize != 0L) {
+            try {
+                invokeV(getWindowWidth(), getWindowHeight(), sFnGl4esUpdateMainFbSize);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sFnGl4esRegisterCallback != 0L) {
+            try {
+                invokePV(setGetMainFbSizeAddr, sFnGl4esRegisterCallback);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean applyNativeWindowSwapInterval(int interval) {
+        ensureAdpfFunctions();
+        long nativeWin = parseNativeWindowHandle();
+        if (nativeWin == 0L || sFnNativeWindowSetSwapInterval == 0L) {
+            return false;
+        }
+        try {
+            return invokePI(nativeWin, interval, sFnNativeWindowSetSwapInterval) == 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void syncPostSwapTelemetry() {
+        MappedByteBuffer mmap = sInputMmap;
+        if (mmap == null) {
+            ensureInputMmap();
+            mmap = sInputMmap;
+        }
+        if (mmap != null) {
+            try {
+                sSwapFrameCount++;
+                mmap.putLong(32, sSwapFrameCount);
+                if (sAdpfBoundOnThread && sFnAdpfUpdateTargetUs != 0L) {
+                    long targetNs = mmap.getLong(24);
+                    if (targetNs >= 2_000_000L && targetNs <= 50_000_000L && targetNs != sLastAdpfTargetNanos) {
+                        sLastAdpfTargetNanos = targetNs;
+                        invokeI((int) (targetNs / 1000L), sFnAdpfUpdateTargetUs);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public static synchronized SharedLibrary getEglLib() {
@@ -320,7 +453,33 @@ public final class DomreiNativeBridge {
         }
     }
 
+    public static void updateDynamicWindowSize(int width, int height) {
+        if (width > 0 && height > 0) {
+            sDynamicWindowWidth = width;
+            sDynamicWindowHeight = height;
+            if (sFnGl4esUpdateMainFbSize != 0L) {
+                try {
+                    invokeV(width, height, sFnGl4esUpdateMainFbSize);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     public static int getWindowWidth() {
+        MappedByteBuffer mmap = sInputMmap;
+        if (mmap == null) {
+            ensureInputMmap();
+            mmap = sInputMmap;
+        }
+        if (mmap != null) {
+            try {
+                int w = mmap.getInt(12);
+                if (w > 0) return w;
+            } catch (Throwable ignored) { }
+        }
+        int dynW = sDynamicWindowWidth;
+        if (dynW > 0) return dynW;
         String s = System.getProperty("domrei.window.width", System.getenv("DOMREI_WINDOW_WIDTH"));
         if (s != null && !s.isEmpty()) {
             try {
@@ -339,6 +498,19 @@ public final class DomreiNativeBridge {
     }
 
     public static int getWindowHeight() {
+        MappedByteBuffer mmap = sInputMmap;
+        if (mmap == null) {
+            ensureInputMmap();
+            mmap = sInputMmap;
+        }
+        if (mmap != null) {
+            try {
+                int h = mmap.getInt(16);
+                if (h > 0) return h;
+            } catch (Throwable ignored) { }
+        }
+        int dynH = sDynamicWindowHeight;
+        if (dynH > 0) return dynH;
         String s = System.getProperty("domrei.window.height", System.getenv("DOMREI_WINDOW_HEIGHT"));
         if (s != null && !s.isEmpty()) {
             try {
@@ -590,7 +762,7 @@ public final class DomreiNativeBridge {
                 );
                 PointerBuffer configs = stack.mallocPointer(1);
                 IntBuffer numConfigs = stack.mallocInt(1);
-                int ok = invokePPPPPI(sEglDisplay, memAddress(attribs), memAddress(configs), 1, memAddress(numConfigs), eglChooseConfig);
+                int ok = invokePPPPPI(sEglDisplay, memAddress(attribs), memAddress(configs), 1L, memAddress(numConfigs), eglChooseConfig);
                 if (ok == 0 || numConfigs.get(0) == 0) {
                     IntBuffer fallbackAttribs = stack.ints(
                         0x3024, 8,
@@ -600,7 +772,7 @@ public final class DomreiNativeBridge {
                         0x3040, desktopGl ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT,
                         EGL_NONE
                     );
-                    invokePPPPPI(sEglDisplay, memAddress(fallbackAttribs), memAddress(configs), 1, memAddress(numConfigs), eglChooseConfig);
+                    invokePPPPPI(sEglDisplay, memAddress(fallbackAttribs), memAddress(configs), 1L, memAddress(numConfigs), eglChooseConfig);
                 }
                 if (numConfigs.get(0) > 0) {
                     sEglConfig = configs.get(0);
@@ -614,6 +786,14 @@ public final class DomreiNativeBridge {
                 if (nativeWin != 0L) {
                     IntBuffer winAttribs = stack.ints(EGL_NONE);
                     surface = invokePPPPP(sEglDisplay, sEglConfig, nativeWin, memAddress(winAttribs), eglCreateWindowSurface);
+                    if (surface != 0L) {
+                        long eglSurfaceAttrib = egl.getFunctionAddress("eglSurfaceAttrib");
+                        if (eglSurfaceAttrib != 0L) {
+                            // Hint EGL_SWAP_BEHAVIOR (0x3093) = EGL_BUFFER_DESTROYED (0x3095) so Adreno/Mali
+                            // skip unnecessary full-frame tile preserve/resolve copies between swaps.
+                            invokePPI(sEglDisplay, surface, 0x3093, 0x3095, eglSurfaceAttrib);
+                        }
+                    }
                     System.out.println("[DomreiGLFW] Attached EGL WindowSurface=0x" + Long.toHexString(surface) + " to ANativeWindow=0x" + Long.toHexString(nativeWin));
                 }
                 if (surface == 0L) {
@@ -726,9 +906,23 @@ public final class DomreiNativeBridge {
             }
             sCurrentContext = ctx;
             bindOsMesaFrameBuffer(ctx);
+            bindAdpfRenderThread();
+            if (sLastSwapIntervalCtx != ctx) {
+                sLastSwapIntervalCtx = ctx;
+                if (!isSurfaceVsyncEnabled()) {
+                    setEglSwapInterval(0);
+                }
+            }
             return true;
         }
-        return makeRealEglCurrent(ctx);
+        boolean ok = makeRealEglCurrent(ctx);
+        if (ok && ctx != 0L) {
+            long activeSurface = resolveSurfaceForContext(ctx);
+            if (activeSurface != 0L && activeSurface == sEglSurface) {
+                bindAdpfRenderThread();
+            }
+        }
+        return ok;
     }
 
     private static long resolveSurfaceForContext(long ctx) {
@@ -761,8 +955,8 @@ public final class DomreiNativeBridge {
         int ok = invokePPPPI(sEglDisplay, surface, surface, ctx, eglMakeCurrent);
         if (ok != 0) {
             sCurrentContext = ctx;
-            if (!sInitialSwapIntervalApplied) {
-                sInitialSwapIntervalApplied = true;
+            if (sLastSwapIntervalCtx != ctx) {
+                sLastSwapIntervalCtx = ctx;
                 if (!isSurfaceVsyncEnabled()) {
                     setEglSwapInterval(0);
                 }
@@ -809,6 +1003,9 @@ public final class DomreiNativeBridge {
 
     public static boolean swapEglBuffers(long ctx) {
         long activeCtx = (ctx != 0L) ? ctx : sCurrentContext;
+        if (sAdpfBoundOnThread && sFnAdpfReportBeforeSwap != 0L) {
+            invokeV(sFnAdpfReportBeforeSwap);
+        }
         if (sUseOsMesa) {
             if (activeCtx == 0L) return false;
             if (sFnGlFinish != 0L) {
@@ -818,6 +1015,10 @@ public final class DomreiNativeBridge {
                 if (sFnVtestSwapBuffers != 0L) {
                     invokeV(sFnVtestSwapBuffers);
                 }
+                if (sAdpfBoundOnThread && sFnAdpfMarkPostSwap != 0L) {
+                    invokeV(sFnAdpfMarkPostSwap);
+                }
+                syncPostSwapTelemetry();
                 return true;
             }
             long nativeWin = parseNativeWindowHandle();
@@ -826,6 +1027,10 @@ public final class DomreiNativeBridge {
                 sOsMesaLockedWindow = false;
             }
             bindOsMesaFrameBuffer(activeCtx);
+            if (sAdpfBoundOnThread && sFnAdpfMarkPostSwap != 0L) {
+                invokeV(sFnAdpfMarkPostSwap);
+            }
+            syncPostSwapTelemetry();
             return true;
         }
         if (sEglDisplay == 0L || activeCtx == 0L) return false;
@@ -838,21 +1043,44 @@ public final class DomreiNativeBridge {
             eglSwapBuffers = apiGetFunctionAddress(getEglLib(), "eglSwapBuffers");
             sFnEglSwapBuffers = eglSwapBuffers;
         }
-        return invokePPI(sEglDisplay, surface, eglSwapBuffers) != 0;
+        boolean swapped = invokePPI(sEglDisplay, surface, eglSwapBuffers) != 0;
+        if (sAdpfBoundOnThread && sFnAdpfMarkPostSwap != 0L) {
+            invokeV(sFnAdpfMarkPostSwap);
+        }
+        if (swapped) {
+            syncPostSwapTelemetry();
+            // Reinforce swapInterval(0) on early swaps in case the GL driver/renderer resets
+            // swap interval during initial shader/FBO warmup frames.
+            if ((sSwapFrameCount == 1L || sSwapFrameCount == 5L || sSwapFrameCount == 30L) && !isSurfaceVsyncEnabled()) {
+                setEglSwapInterval(0);
+            }
+        }
+        return swapped;
     }
 
     public static boolean setEglSwapInterval(int interval) {
+        int effectiveInterval = isSurfaceVsyncEnabled() ? interval : 0;
         if (sUseOsMesa) {
+            applyNativeWindowSwapInterval(effectiveInterval);
             return true;
         }
-        if (sEglDisplay == 0L) return false;
-        int effectiveInterval = isSurfaceVsyncEnabled() ? interval : 0;
+        if (sEglDisplay == 0L) {
+            return applyNativeWindowSwapInterval(effectiveInterval);
+        }
         long eglSwapInterval = sFnEglSwapInterval;
         if (eglSwapInterval == 0L) {
             eglSwapInterval = apiGetFunctionAddress(getEglLib(), "eglSwapInterval");
             sFnEglSwapInterval = eglSwapInterval;
         }
-        return invokePI(sEglDisplay, effectiveInterval, eglSwapInterval) != 0;
+        boolean eglOk = eglSwapInterval != 0L && invokePI(sEglDisplay, effectiveInterval, eglSwapInterval) != 0;
+        if (!eglOk) {
+            // Only bypass EGL to ANativeWindow::setSwapInterval when eglSwapInterval itself failed;
+            // calling ANativeWindow::setSwapInterval(0) behind an active EGL surface forces async buffer drops.
+            if (applyNativeWindowSwapInterval(effectiveInterval)) {
+                return true;
+            }
+        }
+        return eglOk;
     }
 
     public static synchronized void terminateEgl() {
@@ -880,22 +1108,31 @@ public final class DomreiNativeBridge {
             sCurrentContext = 0L;
             sLastSwapCtx = 0L;
             sLastSwapSurface = 0L;
-            sInitialSwapIntervalApplied = false;
+            sLastSwapIntervalCtx = 0L;
             sContextSurfaceMap.clear();
+        }
+        if (sAdpfBoundOnThread && sFnAdpfClose != 0L) {
+            sAdpfBoundOnThread = false;
+            invokeV(sFnAdpfClose);
         }
     }
 
     private static synchronized void ensureInputMmap() {
         if (sInputMmap != null) return;
+        long now = System.nanoTime();
+        if (now < sNextMmapProbeNanos) return;
+        sNextMmapProbeNanos = now + 250_000_000L;
         try {
             String tmpDir = System.getProperty("java.io.tmpdir", "");
             File mmapFile = new File(tmpDir, "domrei_input.mmap");
             if (!mmapFile.exists()) return;
-            RandomAccessFile raf = new RandomAccessFile(mmapFile, "rw");
-            if (raf.length() < 1024L) raf.setLength(1024L);
-            sInputMmap = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0L, 1024L);
-            sInputMmap.order(ByteOrder.LITTLE_ENDIAN);
-            sInputLastReadIdx = sInputMmap.getInt(0);
+            try (RandomAccessFile raf = new RandomAccessFile(mmapFile, "rw")) {
+                if (raf.length() < 1024L) raf.setLength(1024L);
+                MappedByteBuffer buf = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0L, 1024L);
+                buf.order(ByteOrder.LITTLE_ENDIAN);
+                sInputLastReadIdx = buf.getInt(0);
+                sInputMmap = buf;
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -936,6 +1173,10 @@ public final class DomreiNativeBridge {
             out2Floats[1] = sInputMmap.getFloat(slotOffset + 20);
             sInputLastReadIdx++;
             sInputMmap.putInt(4, sInputLastReadIdx);
+            if (out4Ints[0] == 6 && out4Ints[1] > 0 && out4Ints[2] > 0) {
+                sDynamicWindowWidth = out4Ints[1];
+                sDynamicWindowHeight = out4Ints[2];
+            }
             return true;
         } catch (Throwable ignored) {
             return false;

@@ -6,23 +6,25 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -31,11 +33,14 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 /**
  * Design defaults for **Domrei-UI-Components**:
@@ -287,13 +292,13 @@ fun Modifier.domreiDismissFocusOnOutsideTap(): Modifier = composed {
     val focusRegistry = LocalDomreiFocusRegistry.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val density = LocalDensity.current
-    val currentIsImeVisible by rememberUpdatedState(WindowInsets.ime.getBottom(density) > 0)
-    var hostCoordinates: LayoutCoordinates? by remember { mutableStateOf(null) }
+    val view = LocalView.current
+    // Stored in a plain array ref so layout coordinate updates never trigger root recomposition.
+    val hostCoordinatesRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
 
     this
-        .onGloballyPositioned { coords -> hostCoordinates = coords }
-        .pointerInput(focusRegistry) {
+        .onGloballyPositioned { coords -> hostCoordinatesRef[0] = coords }
+        .pointerInput(focusRegistry, view) {
             if (focusRegistry == null) return@pointerInput
             awaitPointerEventScope {
                 var trackingId: androidx.compose.ui.input.pointer.PointerId? = null
@@ -315,15 +320,17 @@ fun Modifier.domreiDismissFocusOnOutsideTap(): Modifier = composed {
                     }
                     if (tracked.changedToUpIgnoreConsumed()) {
                         if (!wasDrag) {
-                            val rootPos = hostCoordinates
+                            val rootPos = hostCoordinatesRef[0]
                                 ?.takeIf { it.isAttached }
                                 ?.localToRoot(tracked.position)
                                 ?: tracked.position
+                            val isImeVisible = ViewCompat.getRootWindowInsets(view)
+                                ?.isVisible(WindowInsetsCompat.Type.ime()) == true
                             when (
                                 resolveOutsideTapAction(
                                     activeBoundsInRoot = focusRegistry.activeBoundsInRoot,
                                     tapPositionInRoot = rootPos,
-                                    isImeVisible = currentIsImeVisible,
+                                    isImeVisible = isImeVisible,
                                 )
                             ) {
                                 DomreiOutsideTapAction.HIDE_KEYBOARD -> keyboardController?.hide()
@@ -343,6 +350,31 @@ fun Modifier.domreiDismissFocusOnOutsideTap(): Modifier = composed {
 }
 
 /**
+ * Draws an animated background color and optional inset border in the draw phase so color
+ * transitions never force recomposition of container contents.
+ */
+fun Modifier.domreiSurface(
+    shape: Shape,
+    backgroundColor: State<Color>,
+    borderColor: State<Color>? = null,
+    borderWidth: Dp = 1.dp,
+): Modifier = this
+    .clip(shape)
+    .drawWithCache {
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val stroke = borderColor?.let { Stroke(width = borderWidth.toPx() * 2f) }
+        onDrawBehind {
+            drawOutline(outline = outline, color = backgroundColor.value)
+            if (borderColor != null && stroke != null) {
+                val bc = borderColor.value
+                if (bc.alpha > 0f) {
+                    drawOutline(outline = outline, color = bc, style = stroke)
+                }
+            }
+        }
+    }
+
+/**
  * Interactive press-scale modifier shared across `Domrei-UI-Components` with optional tap audio
  * delegated to [LocalDomreiTapFeedback].
  */
@@ -350,13 +382,15 @@ fun Modifier.domreiPressClickable(
     enabled: Boolean = true,
     pressScale: Float = 0.95f,
     playFeedback: Boolean = true,
+    role: Role? = null,
+    onClickLabel: String? = null,
     onClick: () -> Unit,
 ): Modifier = composed {
     val tapFeedback = LocalDomreiTapFeedback.current
     val currentOnClick by rememberUpdatedState(onClick)
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (isPressed && enabled) pressScale else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
@@ -366,11 +400,14 @@ fun Modifier.domreiPressClickable(
     )
     this
         .graphicsLayer {
+            val scale = scaleState.value
             scaleX = scale
             scaleY = scale
         }
         .clickable(
             enabled = enabled,
+            onClickLabel = onClickLabel,
+            role = role,
             interactionSource = interactionSource,
             indication = null,
             onClick = {

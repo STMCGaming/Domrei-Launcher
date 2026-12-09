@@ -6,10 +6,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
-import androidx.annotation.DrawableRes
+import android.graphics.RectF
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.InputStream
@@ -18,14 +17,6 @@ import java.net.URL
 
 /** Helpers to load and normalize Minecraft skin / cape textures. */
 object SkinUtils {
-
-    /** Decode a skin from a drawable/raw resource without density scaling. */
-    fun fromResource(context: Context, @DrawableRes resId: Int): Bitmap {
-        val options = BitmapFactory.Options().apply { inScaled = false }
-        return requireNotNull(BitmapFactory.decodeResource(context.resources, resId, options)) {
-            "Cannot decode skin resource $resId"
-        }
-    }
 
     /** Decode a skin from an asset file, e.g. `"skins/my_skin.png"`. */
     fun fromAsset(context: Context, path: String): Bitmap =
@@ -105,13 +96,22 @@ object SkinUtils {
         val scale = w / 64
         val out = Bitmap.createBitmap(w, w, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        canvas.drawBitmap(src, 0f, 0f, null)
+        val copyPaint = Paint().apply { isFilterBitmap = false }
+        canvas.drawBitmap(src, 0f, 0f, copyPaint)
 
+        val srcRect = Rect()
+        val dstRect = RectF()
         fun mirror(sx: Int, sy: Int, sw: Int, sh: Int, dx: Int, dy: Int) {
-            val part = Bitmap.createBitmap(src, sx * scale, sy * scale, sw * scale, sh * scale)
-            val m = Matrix().apply { preScale(-1f, 1f) }
-            val flipped = Bitmap.createBitmap(part, 0, 0, part.width, part.height, m, false)
-            canvas.drawBitmap(flipped, (dx * scale).toFloat(), (dy * scale).toFloat(), null)
+            val pw = sw * scale
+            val ph = sh * scale
+            val left = (dx * scale).toFloat()
+            val top = (dy * scale).toFloat()
+            srcRect.set(sx * scale, sy * scale, (sx + sw) * scale, (sy + sh) * scale)
+            dstRect.set(left, top, left + pw, top + ph)
+            canvas.save()
+            canvas.scale(-1f, 1f, left + pw * 0.5f, top)
+            canvas.drawBitmap(src, srcRect, dstRect, copyPaint)
+            canvas.restore()
         }
         // Leg: top, bottom, outer, front, inner, back
         mirror(4, 16, 4, 4, 20, 48)
@@ -135,15 +135,19 @@ object SkinUtils {
      * (x 50..51 top and 54..55 front/side) is fully transparent.
      */
     fun isSlim(skin: Bitmap): Boolean {
-        if (skin.width != skin.height) return false
+        if (skin.width != skin.height || skin.width < 64 || skin.width % 64 != 0) return false
         val s = skin.width / 64
-        fun transparent(x: Int, y: Int, w: Int, h: Int): Boolean {
-            for (py in y * s until (y + h) * s) for (px in x * s until (x + w) * s) {
-                if ((skin.getPixel(px, py) ushr 24) != 0) return false
+        val rowStride = 2 * s
+        val pixels = IntArray(rowStride * 12 * s)
+        fun transparent(x: Int, y: Int, h: Int): Boolean {
+            val count = rowStride * h * s
+            skin.getPixels(pixels, 0, rowStride, x * s, y * s, rowStride, h * s)
+            for (i in 0 until count) {
+                if ((pixels[i] ushr 24) != 0) return false
             }
             return true
         }
-        return transparent(50, 16, 2, 4) && transparent(54, 20, 2, 12)
+        return transparent(50, 16, 4) && transparent(54, 20, 12)
     }
 
     /**

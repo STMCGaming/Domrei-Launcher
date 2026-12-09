@@ -3,21 +3,20 @@ package com.domrei.uicomponents
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,14 +25,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -47,11 +48,12 @@ fun DomreiSwitch(
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    minTouchTarget: Dp = 48.dp,
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
 
-    val trackBg by animateColorAsState(
+    val trackBgState = animateColorAsState(
         targetValue = when {
             !enabled -> colors.surfaceControlDisabled
             checked -> colors.surfaceCardSelected
@@ -60,7 +62,7 @@ fun DomreiSwitch(
         animationSpec = tween(180),
         label = "domreiSwitchTrackBg",
     )
-    val trackBorder by animateColorAsState(
+    val trackBorderState = animateColorAsState(
         targetValue = when {
             !enabled -> colors.borderSubtle
             checked -> colors.accentBorderStrong
@@ -69,7 +71,7 @@ fun DomreiSwitch(
         animationSpec = tween(180),
         label = "domreiSwitchTrackBorder",
     )
-    val thumbColor by animateColorAsState(
+    val thumbColorState = animateColorAsState(
         targetValue = when {
             !enabled -> colors.textActionDisabled
             checked -> colors.accent
@@ -78,7 +80,7 @@ fun DomreiSwitch(
         animationSpec = tween(180),
         label = "domreiSwitchThumb",
     )
-    val thumbOffsetDp by animateDpAsState(
+    val thumbOffsetDpState = animateDpAsState(
         targetValue = if (checked) 20.dp else 0.dp,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
@@ -86,34 +88,45 @@ fun DomreiSwitch(
         ),
         label = "domreiSwitchThumbOffset",
     )
-    val thumbOffsetPx = with(LocalDensity.current) { thumbOffsetDp.toPx() }
 
     Box(
         modifier = modifier
-            .width(44.dp)
-            .height(24.dp)
+            .sizeIn(minWidth = minTouchTarget.coerceAtLeast(44.dp), minHeight = minTouchTarget.coerceAtLeast(24.dp))
+            .semantics(mergeDescendants = true) {
+                toggleableState = ToggleableState(checked)
+            }
             .domreiPressClickable(
                 enabled = enabled,
                 pressScale = 0.94f,
+                role = Role.Switch,
                 onClick = { onCheckedChange(!checked) },
-            )
-            .clip(shapes.control)
-            .background(trackBg)
-            .border(1.dp, trackBorder, shapes.control)
-            .padding(4.dp),
-        contentAlignment = Alignment.CenterStart,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(16.dp)
-                .graphicsLayer { translationX = thumbOffsetPx }
-                .clip(shapes.badge)
-                .background(thumbColor),
-        )
+                .width(44.dp)
+                .height(24.dp)
+                .domreiSurface(
+                    shape = shapes.control,
+                    backgroundColor = trackBgState,
+                    borderColor = trackBorderState,
+                )
+                .padding(4.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer { translationX = thumbOffsetDpState.value.toPx() }
+                    .clip(shapes.badge)
+                    .drawBehind { drawRect(thumbColorState.value) },
+            )
+        }
     }
 }
 
-/** Clickable frosted card row containing a title, optional description, and [DomreiSwitch]. */
+/** Clickable switch row containing a title, optional description, and [DomreiSwitch]. */
 @Composable
 fun DomreiSwitchRow(
     title: String,
@@ -122,22 +135,47 @@ fun DomreiSwitchRow(
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     enabled: Boolean = true,
+    framed: Boolean = true,
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
+    val containerModifier = if (framed) {
+        Modifier
+            .heightIn(min = 48.dp)
+            .semantics(mergeDescendants = true) {
+                toggleableState = ToggleableState(checked)
+            }
             .domreiPressClickable(
                 enabled = enabled,
                 pressScale = 0.985f,
+                role = Role.Switch,
                 onClick = { onCheckedChange(!checked) },
             )
             .clip(shapes.control)
             .background(colors.surfaceCard)
             .border(1.dp, colors.borderDefault, shapes.control)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    } else {
+        Modifier
+            .heightIn(min = 42.dp)
+            .semantics(mergeDescendants = true) {
+                toggleableState = ToggleableState(checked)
+            }
+            .domreiPressClickable(
+                enabled = enabled,
+                pressScale = 0.99f,
+                role = Role.Switch,
+                onClick = { onCheckedChange(!checked) },
+            )
+            .clip(shapes.control)
+            .padding(vertical = 2.dp)
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(containerModifier),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -169,188 +207,7 @@ fun DomreiSwitchRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
             enabled = enabled,
-        )
-    }
-}
-
-/** Square checkbox with lightly rounded corners (`4.dp` radius) and optional label. */
-@Composable
-fun DomreiCheckbox(
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    label: String? = null,
-    enabled: Boolean = true,
-) {
-    val colors = DomreiUiTheme.colors
-    val shapes = DomreiUiTheme.shapes
-
-    val boxBg by animateColorAsState(
-        targetValue = when {
-            !enabled -> colors.surfaceControlDisabled
-            checked -> colors.accent
-            else -> colors.surfaceControlSubtle
-        },
-        animationSpec = tween(160),
-        label = "domreiCheckboxBg",
-    )
-    val boxBorder by animateColorAsState(
-        targetValue = when {
-            !enabled -> colors.borderSubtle
-            checked -> colors.accentBorderStrong
-            else -> colors.borderControlStrong
-        },
-        animationSpec = tween(160),
-        label = "domreiCheckboxBorder",
-    )
-    val checkAlpha by animateFloatAsState(
-        targetValue = if (checked) 1f else 0f,
-        animationSpec = tween(140),
-        label = "domreiCheckAlpha",
-    )
-
-    Row(
-        modifier = modifier
-            .domreiPressClickable(
-                enabled = enabled,
-                pressScale = 0.96f,
-                onClick = { onCheckedChange(!checked) },
-            )
-            .clip(shapes.badge)
-            .padding(vertical = 4.dp, horizontal = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(shapes.badge)
-                .background(boxBg)
-                .border(1.dp, boxBorder, shapes.badge),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checkAlpha > 0.01f) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokePx = 2.dp.toPx()
-                    val path = Path().apply {
-                        moveTo(size.width * 0.24f, size.height * 0.52f)
-                        lineTo(size.width * 0.44f, size.height * 0.72f)
-                        lineTo(size.width * 0.76f, size.height * 0.30f)
-                    }
-                    drawPath(
-                        path = path,
-                        color = colors.onAccent.copy(alpha = checkAlpha),
-                        style = Stroke(
-                            width = strokePx,
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round,
-                        ),
-                    )
-                }
-            }
-        }
-        if (label != null) {
-            Text(
-                text = label,
-                color = if (enabled) colors.textSecondary else colors.textDisabled,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 13.sp,
-                    fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/**
- * Square-rounded radio option (`4.dp` outer box with `2.dp` inner core) aligned cleanly with the
- * launcher's boxy component language.
- */
-@Composable
-fun DomreiRadioOption(
-    selected: Boolean,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val colors = DomreiUiTheme.colors
-    val shapes = DomreiUiTheme.shapes
-
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            !enabled -> colors.borderSubtle
-            selected -> colors.accentBorderStrong
-            else -> colors.borderControlStrong
-        },
-        animationSpec = tween(160),
-        label = "domreiRadioBorder",
-    )
-    val fillColor by animateColorAsState(
-        targetValue = when {
-            !enabled -> colors.surfaceControlDisabled
-            selected -> colors.surfaceCardSelected
-            else -> colors.surfaceControlSubtle
-        },
-        animationSpec = tween(160),
-        label = "domreiRadioFill",
-    )
-    val coreScale by animateFloatAsState(
-        targetValue = if (selected) 1f else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMedium,
-        ),
-        label = "domreiRadioScale",
-    )
-
-    Row(
-        modifier = modifier
-            .domreiPressClickable(
-                enabled = enabled,
-                pressScale = 0.96f,
-                onClick = onClick,
-            )
-            .padding(vertical = 4.dp, horizontal = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(18.dp)
-                .clip(shapes.badge)
-                .background(fillColor)
-                .border(1.dp, borderColor, shapes.badge),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (coreScale > 0.01f) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .graphicsLayer {
-                            scaleX = coreScale
-                            scaleY = coreScale
-                        }
-                        .clip(shapes.indicator)
-                        .background(if (enabled) colors.accent else colors.textDisabled),
-                )
-            }
-        }
-        Text(
-            text = label,
-            color = if (enabled) {
-                if (selected) colors.accent else colors.textSecondary
-            } else {
-                colors.textDisabled
-            },
-            style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            minTouchTarget = 0.dp,
         )
     }
 }
@@ -372,21 +229,27 @@ fun DomreiSegmentedControl(
 
     Row(
         modifier = modifier
-            .clip(shapes.control)
-            .background(if (enabled) colors.surfaceCard else colors.surfaceControlDisabled)
-            .border(1.dp, if (enabled) colors.borderDefault else colors.borderSubtle, shapes.control)
+            .domreiSurface(
+                shape = shapes.control,
+                backgroundColor = androidx.compose.runtime.rememberUpdatedState(
+                    if (enabled) colors.surfaceCard else colors.surfaceControlDisabled,
+                ),
+                borderColor = androidx.compose.runtime.rememberUpdatedState(
+                    if (enabled) colors.borderDefault else colors.borderSubtle,
+                ),
+            )
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEachIndexed { index, option ->
             val isSelected = index == selectedIndex
-            val bg by animateColorAsState(
+            val bgState = animateColorAsState(
                 targetValue = if (isSelected) colors.surfaceCardSelected else colors.surfaceCard.copy(alpha = 0f),
                 animationSpec = tween(200),
                 label = "domreiSegmentBg_$index",
             )
-            val border by animateColorAsState(
+            val borderState = animateColorAsState(
                 targetValue = if (isSelected) colors.borderSelected else colors.borderSubtle.copy(alpha = 0f),
                 animationSpec = tween(200),
                 label = "domreiSegmentBorder_$index",
@@ -404,14 +267,19 @@ fun DomreiSegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 40.dp)
+                    .semantics { selected = isSelected }
                     .domreiPressClickable(
                         enabled = enabled,
                         pressScale = 0.96f,
+                        role = Role.Tab,
                         onClick = { onSelect(index) },
                     )
-                    .clip(shapes.badge)
-                    .background(bg)
-                    .border(1.dp, border, shapes.badge)
+                    .domreiSurface(
+                        shape = shapes.badge,
+                        backgroundColor = bgState,
+                        borderColor = borderState,
+                    )
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center,
             ) {

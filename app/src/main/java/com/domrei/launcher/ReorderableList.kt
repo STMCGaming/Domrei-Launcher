@@ -68,9 +68,6 @@ class ReorderableState(
     var justFinishedDrag by mutableStateOf(false)
         private set
 
-    val isReordering: Boolean
-        get() = draggedKey != null || isDragging || offsetAnimatable.isRunning || draggedOffset != 0f
-
     fun isItemDragging(index: Int, key: Any? = null): Boolean {
         val matchesKey = key != null && draggedKey == key
         val matchesIndex = draggedKey == null && draggedIndex == index

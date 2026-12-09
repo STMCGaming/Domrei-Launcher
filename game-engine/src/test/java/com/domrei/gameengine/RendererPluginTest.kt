@@ -3,7 +3,6 @@ package com.domrei.gameengine
 import com.domrei.gameengine.renderer.PluginConfigData
 import com.domrei.gameengine.renderer.PreparedRenderer
 import com.domrei.gameengine.renderer.RendererConfigCustomizable
-import com.domrei.gameengine.renderer.RendererConfigOption
 import com.domrei.gameengine.renderer.RendererConfigSelectable
 import com.domrei.gameengine.renderer.RendererConfigSpec
 import com.domrei.gameengine.renderer.RendererConfigToggleable
@@ -16,7 +15,6 @@ import com.domrei.gameengine.runtime.InstalledJavaRuntime
 import com.domrei.gameengine.runtime.JavaRuntimeVersion
 import com.domrei.gameengine.runtime.RuntimeAbi
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -132,8 +130,8 @@ class RendererPluginTest {
     }
 
     @Test
-    fun `RendererManager exposes 6 built-in renderers without MobileGlues and builds proper URLs and env`() {
-        val tempRoot = Files.createTempDirectory("zl2_builtin_renderers_test").toFile()
+    fun `RendererManager exposes MojoLauncher 5 built-in renderers and builds proper URLs and env`() {
+        val tempRoot = Files.createTempDirectory("mojo_builtin_renderers_test").toFile()
         try {
             val manager = RendererManager(externalRenderersDir = tempRoot, appContext = null)
             val available = manager.getAvailableRenderers()
@@ -142,41 +140,23 @@ class RendererPluginTest {
             val ids = available.map { it.id }
             assertEquals(
                 listOf(
-                    RendererType.KRYPTON_WRAPPER.id,
                     RendererType.GL4ES.id,
-                    RendererType.KOPPER_ZINK.id,
+                    RendererType.LTW.id,
+                    RendererType.ZINK.id,
                     RendererType.FREEDRENO.id,
-                    RendererType.PANFROST.id,
-                    RendererType.VIRGL.id
+                    RendererType.MESA_DESKTOP.id
                 ),
                 ids
             )
-            assertFalse(ids.contains(RendererType.MOBILE_GLUES.id))
 
             assertEquals(
-                "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/libs/kopper-zink-release.aar",
-                manager.buildRendererAarUrl(RendererType.KOPPER_ZINK)
-            )
-            assertEquals(
-                "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/jniLibs/arm64-v8a/libOSMesa_8.so",
-                manager.buildRendererDirectSoUrl("libOSMesa_8.so", RuntimeAbi.ARM64)
-            )
-            assertEquals(
-                "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/jniLibs/arm64-v8a/libgl4es_114.so",
+                "https://raw.githubusercontent.com/MojoLauncher/MojoLauncher/v3_openjdk/app_mojo/src/main/jniLibs/arm64-v8a/libgl4es_114.so",
                 manager.buildRendererDirectSoUrl("libgl4es_114.so", RuntimeAbi.ARM64)
             )
-
-            // Kopper Zink environment
-            val kopperLib = File(tempRoot, "kopper/libglxshim.so").apply { parentFile?.mkdirs(); writeText("so") }
-            val kopperEnv = manager.buildRendererEnvironment(RendererType.KOPPER_ZINK, kopperLib)
-            assertFalse(kopperEnv.containsKey("POJAV_RENDERER"))
-            assertEquals("opengles3_desktopgl_zink_kopper", kopperEnv["DOMREI_RENDERER"])
-            assertEquals("libEGL_mesa.so", kopperEnv["LIBGL_EGL"])
-            assertEquals(kopperLib.parentFile?.absolutePath, kopperEnv["LIBGL_DRIVERS_PATH"])
-            assertEquals("zink", kopperEnv["GALLIUM_DRIVER"])
-            assertEquals("zink", kopperEnv["MESA_LOADER_DRIVER_OVERRIDE"])
-            assertEquals("4.6", kopperEnv["MESA_GL_VERSION_OVERRIDE"])
-            assertEquals("460", kopperEnv["MESA_GLSL_VERSION_OVERRIDE"])
+            assertEquals(
+                "https://github.com/MojoLauncher/MojoLauncher/releases/download/justicia-h1/MojoLauncher-release.apk",
+                manager.buildMojoApkUrl()
+            )
 
             // GL4ES environment
             val gl4esLib = File(tempRoot, "gl4es/libgl4es_114.so").apply { parentFile?.mkdirs(); writeText("so") }
@@ -184,28 +164,41 @@ class RendererPluginTest {
             assertEquals("opengles2", gl4esEnv["DOMREI_RENDERER"])
             assertEquals("2", gl4esEnv["LIBGL_ES"])
             assertEquals("1", gl4esEnv["LIBGL_NORMALIZE"])
+            assertEquals("0", gl4esEnv["LIBGL_VSYNC"])
+
+            // LTW environment
+            val ltwLib = File(tempRoot, "ltw/libltw.so").apply { parentFile?.mkdirs(); writeText("so") }
+            val ltwEnv = manager.buildRendererEnvironment(RendererType.LTW, ltwLib)
+            assertEquals("opengles3_ltw", ltwEnv["DOMREI_RENDERER"])
+            assertEquals("3", ltwEnv["LIBGL_ES"])
+            assertFalse(ltwEnv.containsKey("POJAV_RENDERER"))
+
+            // Zink environment
+            val zinkLib = File(tempRoot, "zink/libEGL_mesa.so").apply { parentFile?.mkdirs(); writeText("so") }
+            val zinkEnv = manager.buildRendererEnvironment(RendererType.ZINK, zinkLib)
+            assertFalse(zinkEnv.containsKey("POJAV_RENDERER"))
+            assertEquals("vulkan_zink", zinkEnv["DOMREI_RENDERER"])
+            assertEquals("libEGL_mesa.so", zinkEnv["LIBGL_EGL"])
+            assertEquals(zinkLib.parentFile?.absolutePath, zinkEnv["LIBGL_DRIVERS_PATH"])
+            assertEquals("zink", zinkEnv["GALLIUM_DRIVER"])
+            assertEquals("zink", zinkEnv["MESA_LOADER_DRIVER_OVERRIDE"])
+            assertEquals("4.6", zinkEnv["MESA_GL_VERSION_OVERRIDE"])
+            assertEquals("460", zinkEnv["MESA_GLSL_VERSION_OVERRIDE"])
 
             // Freedreno environment
-            val freedrenoLib = File(tempRoot, "freedreno/libOSMesa_8.so").apply { parentFile?.mkdirs(); writeText("so") }
+            val freedrenoLib = File(tempRoot, "freedreno/libEGL_mesa.so").apply { parentFile?.mkdirs(); writeText("so") }
             val freedrenoEnv = manager.buildRendererEnvironment(RendererType.FREEDRENO, freedrenoLib)
-            assertEquals("gallium_freedreno", freedrenoEnv["DOMREI_RENDERER"])
+            assertEquals("freedreno_kgsl", freedrenoEnv["DOMREI_RENDERER"])
             assertEquals("freedreno", freedrenoEnv["GALLIUM_DRIVER"])
             assertEquals("kgsl", freedrenoEnv["MESA_LOADER_DRIVER_OVERRIDE"])
             assertEquals(freedrenoLib.absolutePath, freedrenoEnv["LIB_MESA_NAME"])
 
-            // Panfrost environment
-            val panfrostLib = File(tempRoot, "panfrost/libOSMesa_2300d.so").apply { parentFile?.mkdirs(); writeText("so") }
-            val panfrostEnv = manager.buildRendererEnvironment(RendererType.PANFROST, panfrostLib)
-            assertEquals("gallium_panfrost", panfrostEnv["DOMREI_RENDERER"])
-            assertEquals("panfrost", panfrostEnv["GALLIUM_DRIVER"])
-            assertEquals("1", panfrostEnv["MESA_DISK_CACHE_SINGLE_FILE"])
-
-            // VirGL environment
-            val virglLib = File(tempRoot, "virgl/libOSMesa_2121.so").apply { parentFile?.mkdirs(); writeText("so") }
-            val virglEnv = manager.buildRendererEnvironment(RendererType.VIRGL, virglLib)
-            assertEquals("gallium_virgl", virglEnv["DOMREI_RENDERER"])
-            assertEquals("virpipe", virglEnv["GALLIUM_DRIVER"])
-            assertTrue(virglEnv["VTEST_SOCKET_NAME"].orEmpty().endsWith(".virgl_test"))
+            // Mesa DRM environment
+            val mesaLib = File(tempRoot, "mesa/libEGL_mesa.so").apply { parentFile?.mkdirs(); writeText("so") }
+            val mesaEnv = manager.buildRendererEnvironment(RendererType.MESA_DESKTOP, mesaLib)
+            assertEquals("mesa_desktop", mesaEnv["DOMREI_RENDERER"])
+            assertEquals("libEGL_mesa.so", mesaEnv["LIBGL_EGL"])
+            assertEquals(mesaLib.absolutePath, mesaEnv["LIB_MESA_NAME"])
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -298,7 +291,7 @@ class RendererPluginTest {
             assertTrue(manager.deletePlugin("virgl"))
             val afterDelete = manager.getAvailableRenderers()
             assertFalse(afterDelete.any { it.id == "plugin:virgl" })
-            assertEquals(RendererType.KRYPTON_WRAPPER.displayName, manager.getSelectedRendererDisplayName())
+            assertEquals(RendererType.GL4ES.displayName, manager.getSelectedRendererDisplayName())
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -311,10 +304,10 @@ class RendererPluginTest {
             val manager = RendererManager(externalRenderersDir = tempRoot, appContext = null)
 
             // Built-in renderers do not have hardcoded plugin config specs
-            val kryptonSpec = manager.getRendererConfigSpec(RendererDescriptor.fromBuiltIn(RendererType.KRYPTON_WRAPPER))
-            assertTrue(kryptonSpec.isEmpty)
+            val gl4esSpec = manager.getRendererConfigSpec(RendererDescriptor.fromBuiltIn(RendererType.GL4ES))
+            assertTrue(gl4esSpec.isEmpty)
 
-            val zinkSpec = manager.getRendererConfigSpec(RendererDescriptor.fromBuiltIn(RendererType.KOPPER_ZINK))
+            val zinkSpec = manager.getRendererConfigSpec(RendererDescriptor.fromBuiltIn(RendererType.ZINK))
             assertTrue(zinkSpec.isEmpty)
 
             // A plugin with no declared configSpec (e.g., standalone-configured MobileGlues app) has empty spec

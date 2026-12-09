@@ -152,13 +152,15 @@ class DomreiJvmService : Service() {
                 put("windowWidth", spec.windowWidth)
                 put("windowHeight", spec.windowHeight)
                 put("resolutionScale", spec.resolutionScale)
-                put("requestMaxRefreshRate", spec.requestMaxRefreshRate)
+                put("ignoreNotch", spec.ignoreNotch)
+                put("useAngle", spec.useAngle)
                 put("useSystemVulkanDriver", spec.useSystemVulkanDriver)
                 put("vulkanDriverLibPath", spec.vulkanDriverLibPath ?: "")
                 put("vulkanIcdPath", spec.vulkanIcdPath ?: "")
                 put("useSurfaceViewRendering", spec.useSurfaceViewRendering)
                 put("sustainedPerformanceMode", spec.sustainedPerformanceMode)
                 put("surfaceVsync", spec.surfaceVsync)
+                put("targetFps", spec.targetFps)
             }
         }
 
@@ -238,13 +240,15 @@ class DomreiJvmService : Service() {
                 windowWidth = json.optInt("windowWidth", 1920),
                 windowHeight = json.optInt("windowHeight", 1080),
                 resolutionScale = json.optInt("resolutionScale", 100).coerceIn(25, 100),
-                requestMaxRefreshRate = json.optBoolean("requestMaxRefreshRate", true),
+                ignoreNotch = json.optBoolean("ignoreNotch", false),
+                useAngle = json.optBoolean("useAngle", false),
                 useSystemVulkanDriver = json.optBoolean("useSystemVulkanDriver", false),
                 vulkanDriverLibPath = json.optString("vulkanDriverLibPath").takeIf { it.isNotBlank() },
                 vulkanIcdPath = json.optString("vulkanIcdPath").takeIf { it.isNotBlank() },
                 useSurfaceViewRendering = json.optBoolean("useSurfaceViewRendering", true),
                 sustainedPerformanceMode = json.optBoolean("sustainedPerformanceMode", false),
-                surfaceVsync = json.optBoolean("surfaceVsync", false)
+                surfaceVsync = json.optBoolean("surfaceVsync", false),
+                targetFps = json.optInt("targetFps", 260).let { if (it <= 0) 0 else it.coerceAtMost(480) }
             )
         }
     }

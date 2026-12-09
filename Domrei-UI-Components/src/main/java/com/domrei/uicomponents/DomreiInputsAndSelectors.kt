@@ -11,7 +11,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,6 +50,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Path
@@ -70,6 +70,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -94,6 +95,7 @@ fun DomreiTextField(
     enabled: Boolean = true,
     singleLine: Boolean = true,
     imeAction: ImeAction = ImeAction.Done,
+    keyboardType: KeyboardType = KeyboardType.Text,
     onFocusChange: (Boolean) -> Unit = {},
     onDone: () -> Unit = {},
     trailingContent: (@Composable () -> Unit)? = null,
@@ -109,8 +111,8 @@ fun DomreiTextField(
     val interactionSource = remember { MutableInteractionSource() }
     val focusOwner = remember { Any() }
     var isFocused by remember { mutableStateOf(false) }
-    var fieldBounds by remember { mutableStateOf<Rect?>(null) }
-    var fieldSize by remember { mutableStateOf(IntSize.Zero) }
+    val fieldBoundsRef = remember { arrayOfNulls<Rect>(1) }
+    val fieldSizeRef = remember { arrayOf(IntSize.Zero) }
     val isError = !errorText.isNullOrBlank()
 
     DisposableEffect(focusRegistry) {
@@ -125,12 +127,13 @@ fun DomreiTextField(
                 withFrameNanos { }
                 val extraTop = with(density) { 10.dp.toPx() }
                 val extraBottom = with(density) { 16.dp.toPx() }
-                val targetRect = if (fieldSize.width > 0 && fieldSize.height > 0) {
+                val currentSize = fieldSizeRef[0]
+                val targetRect = if (currentSize.width > 0 && currentSize.height > 0) {
                     Rect(
                         left = 0f,
                         top = -extraTop,
-                        right = fieldSize.width.toFloat(),
-                        bottom = fieldSize.height.toFloat() + extraBottom,
+                        right = currentSize.width.toFloat(),
+                        bottom = currentSize.height.toFloat() + extraBottom,
                     )
                 } else {
                     null
@@ -163,7 +166,7 @@ fun DomreiTextField(
 
     Column(
         modifier = modifier
-            .onSizeChanged { fieldSize = it }
+            .onSizeChanged { fieldSizeRef[0] = it }
             .bringIntoViewRequester(bringIntoViewRequester),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -177,7 +180,10 @@ fun DomreiTextField(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
             ),
-            keyboardOptions = KeyboardOptions(imeAction = imeAction),
+            keyboardOptions = KeyboardOptions(
+                imeAction = imeAction,
+                keyboardType = keyboardType,
+            ),
             keyboardActions = KeyboardActions(
                 onDone = {
                     focusManager.clearFocus(force = true)
@@ -191,7 +197,7 @@ fun DomreiTextField(
                 .fillMaxWidth()
                 .onGloballyPositioned { coords ->
                     val bounds = coords.boundsInRoot()
-                    fieldBounds = bounds
+                    fieldBoundsRef[0] = bounds
                     if (isFocused) {
                         focusRegistry?.updateBounds(focusOwner, bounds)
                     }
@@ -199,7 +205,7 @@ fun DomreiTextField(
                 .onFocusChanged { focusState ->
                     isFocused = focusState.isFocused
                     if (focusState.isFocused) {
-                        focusRegistry?.registerFocus(focusOwner, fieldBounds)
+                        focusRegistry?.registerFocus(focusOwner, fieldBoundsRef[0])
                     } else {
                         focusRegistry?.clearFocus(focusOwner)
                     }
@@ -273,7 +279,7 @@ fun DomreiTextField(
 }
 
 /**
- * Expandable selector card shell shared by [DomreiDropdownSelector] and rich dropdown managers
+ * Expandable selector card shell for rich dropdown managers
  * (such as the launcher's Java Runtime Manager), rendering the title, `prefix + active value`,
  * animated chevron, divider hairline, and spring-animated dropdown body.
  */
@@ -287,26 +293,34 @@ fun DomreiDropdownCard(
     selectedPrefix: String? = null,
     enabled: Boolean = true,
     hasOptions: Boolean = true,
+    framed: Boolean = true,
     headerAction: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
 
-    val chevronRotation by animateFloatAsState(
+    val chevronRotationState = animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
         label = "domreiDropdownChevron",
     )
     val canToggle = enabled && hasOptions
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
+    val shellModifier = if (framed) {
+        Modifier
             .clip(shapes.container)
             .background(if (enabled) colors.surfaceCard else colors.surfaceControlDisabled)
             .border(1.dp, if (enabled) colors.borderDefault else colors.borderSubtle, shapes.container)
             .padding(14.dp)
+    } else {
+        Modifier.padding(vertical = 2.dp)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(shellModifier)
             .animateContentSize(
                 animationSpec = spring(
                     dampingRatio = 0.82f,
@@ -411,26 +425,31 @@ fun DomreiDropdownCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Canvas(
+                val chevronColor = if (enabled) colors.textSecondary else colors.textDisabled
+                Box(
                     modifier = Modifier
                         .size(16.dp)
-                        .graphicsLayer { rotationZ = chevronRotation },
-                ) {
-                    val path = Path().apply {
-                        moveTo(size.width * 0.2f, size.height * 0.36f)
-                        lineTo(size.width * 0.5f, size.height * 0.68f)
-                        lineTo(size.width * 0.8f, size.height * 0.36f)
-                    }
-                    drawPath(
-                        path = path,
-                        color = if (enabled) colors.textSecondary else colors.textDisabled,
-                        style = Stroke(
-                            width = 1.8.dp.toPx(),
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round,
-                        ),
-                    )
-                }
+                        .graphicsLayer { rotationZ = chevronRotationState.value }
+                        .drawWithCache {
+                            val chevronPath = Path().apply {
+                                moveTo(size.width * 0.2f, size.height * 0.36f)
+                                lineTo(size.width * 0.5f, size.height * 0.68f)
+                                lineTo(size.width * 0.8f, size.height * 0.36f)
+                            }
+                            val stroke = Stroke(
+                                width = 1.8.dp.toPx(),
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round,
+                            )
+                            onDrawBehind {
+                                drawPath(
+                                    path = chevronPath,
+                                    color = chevronColor,
+                                    style = stroke,
+                                )
+                            }
+                        },
+                )
             }
         }
 
@@ -458,7 +477,7 @@ fun DomreiDropdownCard(
     }
 }
 
-/** Option item row used inside [DomreiDropdownCard] and [DomreiDropdownSelector]. */
+/** Option item row used inside [DomreiDropdownCard]. */
 @Composable
 fun DomreiDropdownOption(
     selected: Boolean,
@@ -468,7 +487,7 @@ fun DomreiDropdownOption(
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
-    val itemBg by animateColorAsState(
+    val itemBgState = animateColorAsState(
         targetValue = if (selected) colors.surfaceCardSelected else colors.surfaceCard.copy(alpha = 0f),
         animationSpec = tween(180),
         label = "domreiDropdownItemBg",
@@ -484,64 +503,12 @@ fun DomreiDropdownOption(
         modifier = modifier
             .fillMaxWidth()
             .then(clickModifier)
-            .clip(shapes.control)
-            .background(itemBg)
+            .domreiSurface(
+                shape = shapes.control,
+                backgroundColor = itemBgState,
+            )
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
         content = content,
     )
-}
-
-/**
- * Unified expandable dropdown selector styled like Domrei Launcher's Renderer settings card
- * (`surfaceCard` container, `borderDefault` stroke, internal `borderSubtle` divider, and
- * `surfaceCardSelected` / `accent` highlighted active option) with square-rounded `8.dp`/`6.dp`
- * geometry.
- */
-@Composable
-fun DomreiDropdownSelector(
-    options: List<String>,
-    selectedIndex: Int,
-    onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-    label: String? = null,
-    selectedPrefix: String? = null,
-    enabled: Boolean = true,
-) {
-    val colors = DomreiUiTheme.colors
-    var expanded by remember { mutableStateOf(false) }
-    val selectedText = options.getOrNull(selectedIndex).orEmpty()
-
-    DomreiDropdownCard(
-        selectedValue = selectedText,
-        expanded = expanded,
-        onExpandedChange = { expanded = it },
-        modifier = modifier,
-        label = label,
-        selectedPrefix = selectedPrefix,
-        enabled = enabled,
-        hasOptions = options.isNotEmpty(),
-    ) {
-        options.forEachIndexed { index, option ->
-            val isSelected = index == selectedIndex
-            DomreiDropdownOption(
-                selected = isSelected,
-                onClick = {
-                    onSelect(index)
-                    expanded = false
-                },
-            ) {
-                Text(
-                    text = option,
-                    color = if (isSelected) colors.accent else colors.textPrimary,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontSize = 13.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
 }

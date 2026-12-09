@@ -38,17 +38,7 @@ data class PartVisibility(
     val rightLeg: LayerVisibility = LayerVisibility.Both,
     val leftLeg: LayerVisibility = LayerVisibility.Both,
     val cape: Boolean = true,
-) {
-    /** Returns a copy with every outer layer set to [visible]. */
-    fun withOuterLayers(visible: Boolean) = copy(
-        head = head.copy(outer = visible),
-        body = body.copy(outer = visible),
-        rightArm = rightArm.copy(outer = visible),
-        leftArm = leftArm.copy(outer = visible),
-        rightLeg = rightLeg.copy(outer = visible),
-        leftLeg = leftLeg.copy(outer = visible),
-    )
-}
+)
 
 /** Simple directional + ambient lighting. Direction is in camera space (x right, y up, z towards viewer). */
 @Immutable

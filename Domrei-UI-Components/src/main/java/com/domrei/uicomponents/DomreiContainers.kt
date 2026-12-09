@@ -4,23 +4,19 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,12 +39,12 @@ fun DomreiCard(
 ) {
     val colors = DomreiUiTheme.colors
     val shapes = DomreiUiTheme.shapes
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = if (selected) colors.surfaceCardSelected else colors.surfaceCard,
         animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "domreiCardBg",
     )
-    val borderColor by animateColorAsState(
+    val borderColorState = animateColorAsState(
         targetValue = if (selected) colors.borderSelected else colors.borderDefault,
         animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "domreiCardBorder",
@@ -63,9 +59,11 @@ fun DomreiCard(
     Column(
         modifier = modifier
             .then(clickableModifier)
-            .clip(shapes.container)
-            .background(bgColor)
-            .border(1.dp, borderColor, shapes.container)
+            .domreiSurface(
+                shape = shapes.container,
+                backgroundColor = bgColorState,
+                borderColor = borderColorState,
+            )
             .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -102,49 +100,17 @@ fun DomreiCard(
 @Composable
 fun DomreiDivider(modifier: Modifier = Modifier) {
     val colors = DomreiUiTheme.colors
+    val dividerBrush = remember(colors.dividerEdge, colors.dividerCenter) {
+        Brush.horizontalGradient(
+            0.0f to colors.dividerEdge,
+            0.5f to colors.dividerCenter,
+            1.0f to colors.dividerEdge,
+        )
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(1.dp)
-            .background(
-                Brush.horizontalGradient(
-                    0.0f to colors.dividerEdge,
-                    0.5f to colors.dividerCenter,
-                    1.0f to colors.dividerEdge,
-                ),
-            ),
+            .background(dividerBrush),
     )
-}
-
-/** Section header row with an optional small square-rounded status badge. */
-@Composable
-fun DomreiSectionHeader(
-    title: String,
-    modifier: Modifier = Modifier,
-    badgeText: String? = null,
-) {
-    val colors = DomreiUiTheme.colors
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = title,
-            color = colors.textPrimary,
-            style = MaterialTheme.typography.titleSmall.copy(
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        if (!badgeText.isNullOrBlank()) {
-            DomreiBadge(
-                text = badgeText,
-                tone = DomreiBadgeTone.ACCENT,
-            )
-        }
-    }
 }

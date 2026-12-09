@@ -46,6 +46,10 @@ public class PojavRendererInit {
             return;
         }
         long getProcAddress = functionProvider.getFunctionAddress("gl4es_GetProcAddress");
+        long setGetMainFbSize = functionProvider.getFunctionAddress("set_getmainfbsize");
+        if (setGetMainFbSize != 0L) {
+            org.lwjgl.domrei.DomreiNativeBridge.registerGl4esMainFbSizeCallback(setGetMainFbSize);
+        }
         if (!sLoggedInit) {
             sLoggedInit = true;
             String libName = (functionProvider instanceof SharedLibrary)
@@ -53,7 +57,8 @@ public class PojavRendererInit {
                 : System.getProperty("org.lwjgl.opengl.libname", "unknown");
             System.out.println(
                 "[DomreiGL] Initialized GL4ES capabilities bridge for " + libName +
-                " (gl4es_GetProcAddress=0x" + Long.toHexString(getProcAddress) + ")"
+                " (gl4es_GetProcAddress=0x" + Long.toHexString(getProcAddress) +
+                ", set_getmainfbsize=0x" + Long.toHexString(setGetMainFbSize) + ")"
             );
         }
     }

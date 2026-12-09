@@ -1,8 +1,6 @@
 package com.domrei.gameengine
 
 import com.domrei.gameengine.log.EngineLogManager
-import com.domrei.gameengine.renderer.KryptonWrapperConfig
-import com.domrei.gameengine.renderer.MobileGluesConfig
 import com.domrei.gameengine.renderer.PreparedRenderer
 import com.domrei.gameengine.renderer.RendererManager
 import com.domrei.gameengine.renderer.RendererType
@@ -114,48 +112,43 @@ class DomreiGameEngineTest {
     }
 
     @Test
-    fun `RendererManager configures MobileGlues and Krypton Wrapper environments`() {
+    fun `RendererManager configures MojoLauncher GL4ES, LTW, and Zink environments`() {
         val tempRoot = Files.createTempDirectory("domrei_renderer_test").toFile()
         try {
             val rendererManager = RendererManager(externalRenderersDir = tempRoot, internalExecRenderersDir = tempRoot)
 
-            val mgLib = File(tempRoot, "opengles3_mg/arm64-v8a/libmobileglues.so").apply {
+            val gl4esLib = File(tempRoot, "opengles2/arm64-v8a/libgl4es_114.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1, 2, 3, 4))
             }
-            val mgConfig = MobileGluesConfig(enableANGLE = 1, enableNoError = 1, maxGlslCacheSize = 128)
-            val mgConfigFile = File(tempRoot, "mobileglues/mg_config.json").apply {
-                parentFile?.mkdirs()
-                writeText(mgConfig.toJsonString())
-            }
-            val mgEnv = rendererManager.buildRendererEnvironment(
-                type = RendererType.MOBILE_GLUES,
-                nativeLibFile = mgLib,
-                configFile = mgConfigFile,
-                mobileGluesConfig = mgConfig
+            val gl4esAngleEnv = rendererManager.buildRendererEnvironment(
+                type = RendererType.GL4ES,
+                nativeLibFile = gl4esLib,
+                anglePaths = "/system/lib64/libEGL_angle.so" to "/system/lib64/libGLESv2_angle.so",
+                forceVsync = false
             )
-            assertEquals("opengles3_mg", mgEnv["DOMREI_RENDERER"])
-            assertFalse(mgEnv.containsKey("POJAV_RENDERER"))
-            assertEquals("libmobileglues.so", mgEnv["LIBGL_EGL"])
-            assertEquals("3", mgEnv["LIBGL_ES"])
-            assertEquals(mgConfigFile.parentFile?.absolutePath, mgEnv["MG_DIR_PATH"])
+            assertEquals("opengles2", gl4esAngleEnv["DOMREI_RENDERER"])
+            assertFalse(gl4esAngleEnv.containsKey("POJAV_RENDERER"))
+            assertEquals("/system/lib64/libEGL_angle.so", gl4esAngleEnv["LIBGL_EGL"])
+            assertEquals("/system/lib64/libGLESv2_angle.so", gl4esAngleEnv["LIBGL_GLES"])
+            assertEquals("2", gl4esAngleEnv["LIBGL_ES"])
+            assertEquals("0", gl4esAngleEnv["LIBGL_VSYNC"])
 
-            val kryptonLib = File(tempRoot, "opengles3_krypton/arm64-v8a/libng_gl4es.so").apply {
+            val ltwLib = File(tempRoot, "opengles3_ltw/arm64-v8a/libltw.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(5, 6, 7, 8))
             }
-            val kryptonEnv = rendererManager.buildRendererEnvironment(
-                type = RendererType.KRYPTON_WRAPPER,
-                nativeLibFile = kryptonLib,
-                kryptonConfig = KryptonWrapperConfig()
+            val ltwEnv = rendererManager.buildRendererEnvironment(
+                type = RendererType.LTW,
+                nativeLibFile = ltwLib,
+                forceVsync = true
             )
-            assertEquals("opengles3_krypton", kryptonEnv["DOMREI_RENDERER"])
-            assertFalse(kryptonEnv.containsKey("POJAV_RENDERER"))
-            assertEquals("31", kryptonEnv["LIBGL_GL"])
-            assertEquals("3", kryptonEnv["LIBGL_ES"])
-            assertEquals("1", kryptonEnv["LIBGL_USE_MC_COLOR"])
-            assertEquals("1", kryptonEnv["LIBGL_NORMALIZE"])
-            assertEquals("1", kryptonEnv["LIBGL_NOERROR"])
+            assertEquals("opengles3_ltw", ltwEnv["DOMREI_RENDERER"])
+            assertFalse(ltwEnv.containsKey("POJAV_RENDERER"))
+            assertEquals("libEGL.so", ltwEnv["LIBGL_EGL"])
+            assertEquals("3", ltwEnv["LIBGL_ES"])
+            assertFalse(ltwEnv.containsKey("LIBGL_VSYNC"))
+            assertEquals("1", ltwEnv["LIBGL_NOERROR"])
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -196,17 +189,17 @@ class DomreiGameEngineTest {
                 releaseVersionTag = "2"
             )
 
-            val fakeMgSo = File(tempRoot, "renderers/opengles3_mg/arm64-v8a/libmobileglues.so").apply {
+            val fakeLtwSo = File(tempRoot, "renderers/opengles3_ltw/arm64-v8a/libltw.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1, 2, 3))
             }
             val renderer = PreparedRenderer(
-                type = RendererType.MOBILE_GLUES,
-                nativeLibFile = fakeMgSo,
-                nativeLibDir = fakeMgSo.parentFile!!,
+                type = RendererType.LTW,
+                nativeLibFile = fakeLtwSo,
+                nativeLibDir = fakeLtwSo.parentFile!!,
                 configFile = null,
-                environmentVars = rendererManager.buildRendererEnvironment(RendererType.MOBILE_GLUES, fakeMgSo),
-                jvmSystemProperties = rendererManager.buildRendererJvmProperties(RendererType.MOBILE_GLUES, fakeMgSo)
+                environmentVars = rendererManager.buildRendererEnvironment(RendererType.LTW, fakeLtwSo),
+                jvmSystemProperties = rendererManager.buildRendererJvmProperties(RendererType.LTW, fakeLtwSo)
             )
 
             val baseJson = JSONObject(
@@ -265,10 +258,10 @@ class DomreiGameEngineTest {
 
             assertEquals("net.fabricmc.loader.impl.launch.knot.KnotClient", spec.mainClass)
             assertEquals("19", spec.assetIndexId)
-            assertEquals("opengles3_mg", spec.environment["DOMREI_RENDERER"])
+            assertEquals("opengles3_ltw", spec.environment["DOMREI_RENDERER"])
             assertFalse(spec.environment.containsKey("POJAV_RENDERER"))
             assertFalse(spec.jvmArguments.contains("-XstartOnFirstThread"))
-            assertTrue(spec.jvmArguments.contains("-Dorg.lwjgl.opengl.libname=libmobileglues.so"))
+            assertTrue(spec.jvmArguments.contains("-Dorg.lwjgl.opengl.libname=libltw.so"))
             assertTrue(spec.jvmArguments.contains("-Dsodium.checks.issue2561=false"))
             assertTrue(spec.gameArguments.contains("DomreiTester"))
 
@@ -286,9 +279,9 @@ class DomreiGameEngineTest {
             assertEquals(spec.windowWidth, roundTrip.windowWidth)
             assertEquals(spec.windowHeight, roundTrip.windowHeight)
 
-            DomreiJliRunner.enforceReadOnlyExecutablePermissions(fakeMgSo.parentFile!!)
-            assertFalse(fakeMgSo.canWrite())
-            DomreiJliRunner.restoreWritablePermissions(fakeMgSo.parentFile!!)
+            DomreiJliRunner.enforceReadOnlyExecutablePermissions(fakeLtwSo.parentFile!!)
+            assertFalse(fakeLtwSo.canWrite())
+            DomreiJliRunner.restoreWritablePermissions(fakeLtwSo.parentFile!!)
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -537,7 +530,7 @@ class DomreiGameEngineTest {
     }
 
     @Test
-    fun `RendererManager exposes built-in ZalithLauncher2 renderers and falls back from unknown ids`() {
+    fun `RendererManager exposes MojoLauncher renderers and falls back from unknown ids`() {
         val tempRoot = Files.createTempDirectory("domrei_renderer_selection_test").toFile()
         try {
             val manager = RendererManager(externalRenderersDir = tempRoot, internalExecRenderersDir = tempRoot)
@@ -546,24 +539,21 @@ class DomreiGameEngineTest {
                 RendererType.builtInRenderers,
                 manager.getAvailableRenderers().mapNotNull { it.builtInType }
             )
-            assertEquals(RendererType.KRYPTON_WRAPPER, manager.getSelectedRenderer())
-
-            // Selecting built-in Kopper Zink or GL4ES persists across reloads
-            File(tempRoot, "selected_renderer.txt").writeText(RendererType.GL4ES.id)
             assertEquals(RendererType.GL4ES, manager.getSelectedRenderer())
 
-            File(tempRoot, "selected_renderer.txt").writeText(RendererType.KOPPER_ZINK.id)
-            assertEquals(RendererType.KOPPER_ZINK, manager.getSelectedRenderer())
+            // Selecting built-in LTW or Zink persists across reloads
+            File(tempRoot, "selected_renderer.txt").writeText(RendererType.LTW.id)
+            assertEquals(RendererType.LTW, manager.getSelectedRenderer())
 
-            // Removed built-in MobileGlues or unknown ids fall back cleanly to Krypton Wrapper
-            File(tempRoot, "selected_renderer.txt").writeText(RendererType.MOBILE_GLUES.id)
-            assertEquals(RendererType.KRYPTON_WRAPPER, manager.getSelectedRenderer())
+            File(tempRoot, "selected_renderer.txt").writeText(RendererType.ZINK.id)
+            assertEquals(RendererType.ZINK, manager.getSelectedRenderer())
 
+            // Removed or unknown ids fall back cleanly to GL4ES
             File(tempRoot, "selected_renderer.txt").writeText("unknown_renderer")
-            assertEquals(RendererType.KRYPTON_WRAPPER, manager.getSelectedRenderer())
+            assertEquals(RendererType.GL4ES, manager.getSelectedRenderer())
 
             File(tempRoot, "selected_renderer.txt").writeText("opengles3_domreigl")
-            assertEquals(RendererType.KRYPTON_WRAPPER, manager.getSelectedRenderer())
+            assertEquals(RendererType.GL4ES, manager.getSelectedRenderer())
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -715,12 +705,12 @@ class DomreiGameEngineTest {
                 libraryDirs = listOf(fakeJvm.parentFile!!),
                 releaseVersionTag = "2"
             )
-            val fakeSo = File(tempRoot, "renderers/opengles3_mg/arm64-v8a/libmobileglues.so").apply {
+            val fakeSo = File(tempRoot, "renderers/opengles3_ltw/arm64-v8a/libltw.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1, 2))
             }
             val renderer = PreparedRenderer(
-                type = RendererType.MOBILE_GLUES,
+                type = RendererType.LTW,
                 nativeLibFile = fakeSo,
                 nativeLibDir = fakeSo.parentFile!!,
                 configFile = null,
@@ -796,12 +786,12 @@ class DomreiGameEngineTest {
                 libraryDirs = listOf(fakeJvm.parentFile!!),
                 releaseVersionTag = "2"
             )
-            val fakeRendererLib = File(tempRoot, "renderers/krypton_wrapper/arm64-v8a/libkrypton.so").apply {
+            val fakeRendererLib = File(tempRoot, "renderers/opengles3_ltw/arm64-v8a/libltw.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1, 2))
             }
             val preparedRenderer = PreparedRenderer(
-                type = RendererType.KRYPTON_WRAPPER,
+                type = RendererType.LTW,
                 nativeLibFile = fakeRendererLib,
                 nativeLibDir = fakeRendererLib.parentFile!!,
                 configFile = null,
@@ -814,7 +804,9 @@ class DomreiGameEngineTest {
                 minecraftVersion = "1.21.4",
                 minecraftRootDir = File(tempRoot, "mc"),
                 instanceGameDir = File(tempRoot, "mc/gamedir"),
-                preferredRenderer = RendererType.KRYPTON_WRAPPER,
+                preferredRenderer = RendererType.LTW,
+                ignoreNotch = true,
+                useAngle = true,
                 useSystemVulkanDriver = true
             )
             val specSysVk = engine.buildLaunchSpecFromJson(requestSysVk, baseJson, null, runtime, preparedRenderer)
@@ -826,10 +818,14 @@ class DomreiGameEngineTest {
             assertTrue(specSysVk.jvmArguments.contains("-Doshi.os.linux.allowudev=false"))
             assertTrue(specSysVk.jvmArguments.contains("-Doshi.os.linux.procfs.logwarning=false"))
             assertTrue(specSysVk.useSystemVulkanDriver)
+            assertTrue(specSysVk.ignoreNotch)
+            assertTrue(specSysVk.useAngle)
 
             val roundTripped = DomreiJvmService.deserializeLaunchSpec(DomreiJvmService.serializeLaunchSpec(specSysVk))
-            assertEquals(RendererType.KRYPTON_WRAPPER, roundTripped.renderer.type)
+            assertEquals(RendererType.LTW, roundTripped.renderer.type)
             assertTrue(roundTripped.useSystemVulkanDriver)
+            assertTrue(roundTripped.ignoreNotch)
+            assertTrue(roundTripped.useAngle)
         } finally {
             tempRoot.deleteRecursively()
         }
@@ -966,12 +962,12 @@ class DomreiGameEngineTest {
                 libraryDirs = listOf(fakeJvm.parentFile!!),
                 releaseVersionTag = "1"
             )
-            val fakeRendererLib = File(tempRoot, "renderers/krypton_wrapper/arm64-v8a/libng_gl4es.so").apply {
+            val fakeRendererLib = File(tempRoot, "renderers/opengles3_ltw/arm64-v8a/libltw.so").apply {
                 parentFile?.mkdirs()
                 writeBytes(byteArrayOf(1, 2))
             }
             val preparedRenderer = PreparedRenderer(
-                type = RendererType.KRYPTON_WRAPPER,
+                type = RendererType.LTW,
                 nativeLibFile = fakeRendererLib,
                 nativeLibDir = fakeRendererLib.parentFile!!,
                 configFile = null,
@@ -997,7 +993,7 @@ class DomreiGameEngineTest {
                 minecraftVersion = "26.3",
                 minecraftRootDir = File(tempRoot, "mc"),
                 instanceGameDir = File(tempRoot, "mc/gamedir"),
-                preferredRenderer = RendererType.KRYPTON_WRAPPER
+                preferredRenderer = RendererType.LTW
             )
 
             val spec = engine.buildLaunchSpecFromJson(request, baseJson263, null, runtime, preparedRenderer)
@@ -1365,5 +1361,36 @@ class DomreiGameEngineTest {
         val secondRef = ((patched[codeArrayStart + 14].toInt() and 0xFF) shl 8) or
             (patched[codeArrayStart + 15].toInt() and 0xFF)
         assertEquals(warnRef, secondRef)
+    }
+
+    @Test
+    fun `JdkManager prioritizes canonical JRE native dirs and skips empty directories`() {
+        val tempRoot = Files.createTempDirectory("domrei_jre_path_opt").toFile()
+        try {
+            val jdkManager = JdkManager(tempRoot)
+            val jreHome = jdkManager.getRuntimeStorageDir(JavaRuntimeVersion.JRE_21)
+            File(jreHome, "bin").mkdirs()
+            val javaBin = File(jreHome, "bin/java").apply { writeText("#!/bin/sh") }
+            val emptyLib = File(jreHome, "lib").apply { mkdirs() }
+            val jliDir = File(jreHome, "lib/jli").apply { mkdirs() }
+            val serverDir = File(jreHome, "lib/server").apply { mkdirs() }
+            File(jliDir, "libjli.so").writeBytes(byteArrayOf(1))
+            File(serverDir, "libjvm.so").writeBytes(byteArrayOf(2))
+            File(jreHome, ".domrei_runtime_version").writeText("2")
+
+            // Symlink jre/lib/server -> ../lib/server should be deduplicated by canonical path
+            val jreServerLink = File(jreHome, "jre/lib/aarch64/server").apply { parentFile?.mkdirs() }
+            runCatching { Files.createSymbolicLink(jreServerLink.toPath(), serverDir.toPath()) }
+
+            val installed = jdkManager.getInstalledRuntime(JavaRuntimeVersion.JRE_21, RuntimeAbi.ARM64)
+            assertNotNull(installed)
+            assertTrue(javaBin.canExecute())
+            val dirPaths = installed!!.libraryDirs.map { it.canonicalPath }
+            // Empty lib dir excluded; jli and server preserved without symlink duplicates
+            assertFalse(dirPaths.contains(emptyLib.canonicalPath))
+            assertEquals(listOf(jliDir.canonicalPath, serverDir.canonicalPath), dirPaths)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }

@@ -22,14 +22,6 @@ class PartPose {
         x = 0f; y = 0f; z = 0f
         visible = true
     }
-
-    fun setRotation(x: Float, y: Float, z: Float) {
-        rotX = x; rotY = y; rotZ = z
-    }
-
-    fun setOffset(x: Float, y: Float, z: Float) {
-        this.x = x; this.y = y; this.z = z
-    }
 }
 
 /** Pose of the full player for one frame. Animations mutate this. */

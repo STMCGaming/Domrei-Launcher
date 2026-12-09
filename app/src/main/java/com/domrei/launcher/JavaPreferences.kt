@@ -1,10 +1,8 @@
 package com.domrei.launcher
 
 import android.app.ActivityManager
-import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import com.domrei.gameengine.JvmGcMode
 import com.domrei.gameengine.runtime.InstalledJavaRuntime
 import com.domrei.gameengine.runtime.JavaRuntimeVersion
@@ -70,10 +68,6 @@ class JavaPreferences(context: Context) {
         )
     }
 
-    fun isCustomMemoryAllocation(): Boolean {
-        return runCatching { prefs.getInt(KEY_MEMORY_ALLOCATION_MB, -1) >= 0 }.getOrDefault(false)
-    }
-
     fun loadMemoryAllocationMb(bounds: MemoryAllocationBounds = loadMemoryBounds()): Int {
         val stored = runCatching { prefs.getInt(KEY_MEMORY_ALLOCATION_MB, -1) }.getOrDefault(-1)
         return if (stored < 0) {
@@ -92,11 +86,6 @@ class JavaPreferences(context: Context) {
         return clamped
     }
 
-    fun resetMemoryAllocation(bounds: MemoryAllocationBounds = loadMemoryBounds()): Int {
-        prefs.edit().remove(KEY_MEMORY_ALLOCATION_MB).apply()
-        return bounds.recommendedMemoryMb
-    }
-
     fun loadCustomJvmArgs(): String {
         return runCatching {
             prefs.getString(KEY_CUSTOM_JVM_ARGS, "").orEmpty()
@@ -111,15 +100,6 @@ class JavaPreferences(context: Context) {
         prefs.edit().remove(KEY_CUSTOM_JVM_ARGS).apply()
     }
 
-    fun loadJvmGcMode(): JvmGcMode {
-        val raw = runCatching { prefs.getString(KEY_JVM_GC_MODE, DEFAULT_GC_MODE.id) }.getOrNull()
-        return JvmGcMode.fromId(raw)
-    }
-
-    fun saveJvmGcMode(mode: JvmGcMode) {
-        prefs.edit().putString(KEY_JVM_GC_MODE, mode.id).apply()
-    }
-
     suspend fun importRuntimeUri(
         sourceUri: Uri,
         jdkManager: JdkManager,
@@ -127,7 +107,7 @@ class JavaPreferences(context: Context) {
     ): Result<InstalledJavaRuntime> = withContext(Dispatchers.IO) {
         runCatching {
             val resolver = appContext.contentResolver
-            val displayName = queryDisplayName(resolver, sourceUri) ?: "imported-runtime.tar.xz"
+            val displayName = resolver.queryDisplayName(sourceUri) ?: "imported-runtime.tar.xz"
             val safeName = displayName.replace('/', '_').replace('\\', '_')
             val cacheDir = File(jdkManager.runtimesDir, ".cache").apply { mkdirs() }
             val tempArchive = File(cacheDir, "import_${System.currentTimeMillis()}_$safeName")
@@ -148,25 +128,12 @@ class JavaPreferences(context: Context) {
         }.onFailure { if (it is CancellationException) throw it }
     }
 
-    private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
-        runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) return c.getString(idx)
-                }
-            }
-        }
-        return uri.lastPathSegment
-    }
-
     companion object {
         private const val PREFS_NAME = "domrei_java_preferences"
         private const val KEY_AUTO_SELECT_RUNTIME = "auto_select_runtime"
         private const val KEY_SELECTED_RUNTIME = "selected_runtime"
         private const val KEY_MEMORY_ALLOCATION_MB = "memory_allocation_mb"
         private const val KEY_CUSTOM_JVM_ARGS = "custom_jvm_args"
-        private const val KEY_JVM_GC_MODE = "jvm_gc_mode"
         const val DEFAULT_AUTO_SELECT_RUNTIME = true
         val DEFAULT_RUNTIME = JavaRuntimeVersion.JRE_21
         val DEFAULT_GC_MODE = JvmGcMode.G1_TUNED

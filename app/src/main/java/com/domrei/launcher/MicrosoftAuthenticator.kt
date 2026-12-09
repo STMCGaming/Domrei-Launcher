@@ -1,18 +1,13 @@
 package com.domrei.launcher
 
-import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStream
-import java.io.InputStreamReader
-import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -145,43 +140,19 @@ object MicrosoftAuthenticator {
     suspend fun authenticateWithCode(
         code: String,
         onProgress: (step: String, progress: Float) -> Unit = { _, _ -> },
-    ): Result<MicrosoftAuthResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            // 1. Exchange code for MSA access & refresh tokens
-            onProgress("Exchanging Microsoft authorization token…", 0.15f)
-            val (msAccessToken, msRefreshToken) = acquireMsaToken(code)
-
-            // 2. Xbox Live authentication
-            onProgress("Authenticating with Xbox Live…", 0.35f)
-            val xblToken = acquireXblToken(msAccessToken)
-
-            // 3. XSTS authorization
-            onProgress("Verifying Xbox Security Token (XSTS)…", 0.55f)
-            val (xblUhs, xstsToken) = acquireXstsToken(xblToken)
-
-            // 4. Minecraft service authentication
-            onProgress("Logging into Minecraft Services…", 0.75f)
-            val mcToken = acquireMinecraftToken(xblUhs, xstsToken)
-
-            // 5 & 6. Concurrently touch store entitlements & fetch profile to save network latency
-            onProgress("Verifying Minecraft ownership & profile…", 0.90f)
-            val profileDeferred = async { fetchMinecraftProfile(mcToken) }
-            val entitlementsDeferred = async { touchStoreEntitlements(mcToken) }
-            entitlementsDeferred.await()
-            val profile = profileDeferred.await()
-
-            MicrosoftAuthResult(
-                username = profile.username,
-                uuid = profile.uuid,
-                accessToken = mcToken,
-                refreshToken = msRefreshToken,
-                skinUrl = profile.skinUrl,
-                capeUrl = profile.capeUrl,
-                isSlim = profile.isSlim,
-                doesOwnGame = true,
-                capes = profile.capes,
-            )
-        }
+    ): Result<MicrosoftAuthResult> = completeMicrosoftAuthFlow(
+        initialStepLabel = "Exchanging Microsoft authorization token…",
+        fallbackRefreshToken = null,
+        onProgress = onProgress,
+    ) {
+        requestMsaToken(
+            errorPrefix = "Failed to exchange Microsoft authorization code",
+            "client_id" to CLIENT_ID,
+            "code" to code,
+            "grant_type" to "authorization_code",
+            "redirect_uri" to REDIRECT_URI,
+            "scope" to "service::user.auth.xboxlive.com::MBI_SSL",
+        )
     }
 
     /**
@@ -190,10 +161,29 @@ object MicrosoftAuthenticator {
     suspend fun refreshAccount(
         refreshToken: String,
         onProgress: (step: String, progress: Float) -> Unit = { _, _ -> },
+    ): Result<MicrosoftAuthResult> = completeMicrosoftAuthFlow(
+        initialStepLabel = "Refreshing Microsoft authorization…",
+        fallbackRefreshToken = refreshToken,
+        onProgress = onProgress,
+    ) {
+        requestMsaToken(
+            errorPrefix = "Failed to refresh Microsoft token",
+            "client_id" to CLIENT_ID,
+            "refresh_token" to refreshToken,
+            "grant_type" to "refresh_token",
+            "scope" to "service::user.auth.xboxlive.com::MBI_SSL",
+        )
+    }
+
+    private suspend fun completeMicrosoftAuthFlow(
+        initialStepLabel: String,
+        fallbackRefreshToken: String?,
+        onProgress: (step: String, progress: Float) -> Unit,
+        acquireTokens: () -> Pair<String, String?>,
     ): Result<MicrosoftAuthResult> = withContext(Dispatchers.IO) {
         runCatching {
-            onProgress("Refreshing Microsoft authorization…", 0.15f)
-            val (msAccessToken, newRefreshToken) = refreshMsaToken(refreshToken)
+            onProgress(initialStepLabel, 0.15f)
+            val (msAccessToken, msRefreshToken) = acquireTokens()
 
             onProgress("Authenticating with Xbox Live…", 0.35f)
             val xblToken = acquireXblToken(msAccessToken)
@@ -204,6 +194,7 @@ object MicrosoftAuthenticator {
             onProgress("Logging into Minecraft Services…", 0.75f)
             val mcToken = acquireMinecraftToken(xblUhs, xstsToken)
 
+            // Concurrently touch store entitlements & fetch profile to save network latency
             onProgress("Verifying Minecraft ownership & profile…", 0.90f)
             val profileDeferred = async { fetchMinecraftProfile(mcToken) }
             val entitlementsDeferred = async { touchStoreEntitlements(mcToken) }
@@ -214,7 +205,7 @@ object MicrosoftAuthenticator {
                 username = profile.username,
                 uuid = profile.uuid,
                 accessToken = mcToken,
-                refreshToken = newRefreshToken ?: refreshToken,
+                refreshToken = msRefreshToken ?: fallbackRefreshToken,
                 skinUrl = profile.skinUrl,
                 capeUrl = profile.capeUrl,
                 isSlim = profile.isSlim,
@@ -224,14 +215,11 @@ object MicrosoftAuthenticator {
         }
     }
 
-    private fun acquireMsaToken(code: String): Pair<String, String?> = retryOnNetworkError {
-        val formData = buildFormData(
-            "client_id" to CLIENT_ID,
-            "code" to code,
-            "grant_type" to "authorization_code",
-            "redirect_uri" to REDIRECT_URI,
-            "scope" to "service::user.auth.xboxlive.com::MBI_SSL",
-        )
+    private fun requestMsaToken(
+        errorPrefix: String,
+        vararg params: Pair<String, String>,
+    ): Pair<String, String?> = retryOnNetworkError {
+        val formData = buildFormData(*params)
         val bodyBytes = formData.toByteArray(StandardCharsets.UTF_8)
 
         val conn = openConnection(AUTH_TOKEN_URL).apply {
@@ -243,51 +231,20 @@ object MicrosoftAuthenticator {
             doOutput = true
         }
 
-        conn.outputStream.use { it.write(bodyBytes) }
-
-        val status = conn.responseCode
-        if (status in 200..299) {
-            val response = readStream(conn)
-            val json = JSONObject(response)
-            val accessToken = json.getString("access_token")
-            val refreshToken = json.optString("refresh_token").takeIf { it.isNotEmpty() }
-            Pair(accessToken, refreshToken)
-        } else {
-            val error = readStream(conn, error = true)
-            throw IllegalStateException("Failed to exchange Microsoft authorization code ($status): $error")
-        }
-    }
-
-    private fun refreshMsaToken(refreshToken: String): Pair<String, String?> = retryOnNetworkError {
-        val formData = buildFormData(
-            "client_id" to CLIENT_ID,
-            "refresh_token" to refreshToken,
-            "grant_type" to "refresh_token",
-            "scope" to "service::user.auth.xboxlive.com::MBI_SSL",
-        )
-        val bodyBytes = formData.toByteArray(StandardCharsets.UTF_8)
-
-        val conn = openConnection(AUTH_TOKEN_URL).apply {
-            requestMethod = "POST"
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            setRequestProperty("charset", "utf-8")
-            setRequestProperty("Content-Length", bodyBytes.size.toString())
-            doInput = true
-            doOutput = true
-        }
-
-        conn.outputStream.use { it.write(bodyBytes) }
-
-        val status = conn.responseCode
-        if (status in 200..299) {
-            val response = readStream(conn)
-            val json = JSONObject(response)
-            val accessToken = json.getString("access_token")
-            val newRefresh = json.optString("refresh_token").takeIf { it.isNotEmpty() }
-            Pair(accessToken, newRefresh)
-        } else {
-            val error = readStream(conn, error = true)
-            throw IllegalStateException("Failed to refresh Microsoft token ($status): $error")
+        try {
+            conn.outputStream.use { it.write(bodyBytes) }
+            val status = conn.responseCode
+            if (status in 200..299) {
+                val json = JSONObject(readStream(conn))
+                val accessToken = json.getString("access_token")
+                val refreshToken = json.optString("refresh_token").takeIf { it.isNotEmpty() }
+                accessToken to refreshToken
+            } else {
+                val error = readStream(conn, error = true)
+                throw IllegalStateException("$errorPrefix ($status): $error")
+            }
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -757,10 +714,5 @@ object MicrosoftAuthenticator {
             else -> rawBytes
         }
         return String(decodedBytes, StandardCharsets.UTF_8)
-    }
-
-    private fun readStream(stream: InputStream?): String {
-        if (stream == null) return ""
-        return BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8), 8192).use { it.readText() }
     }
 }

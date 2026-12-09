@@ -18,7 +18,7 @@ import com.domrei.uicomponents.DomreiUiTheme
 private val DarkColorScheme = darkColorScheme(
     primary = LauncherColorTokens.DefaultAccent,
     secondary = LauncherColorTokens.DefaultAccentSecondary,
-    tertiary = LauncherColorTokens.Pink80,
+    tertiary = LauncherColorTokens.SkyIceSoft,
     background = LauncherColorTokens.Background.SkyStop0,
     surface = LauncherColorTokens.DarkInk,
     onPrimary = LauncherColorTokens.DarkInk,
@@ -28,9 +28,14 @@ private val DarkColorScheme = darkColorScheme(
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = LauncherColorTokens.Purple40,
-    secondary = LauncherColorTokens.PurpleGrey40,
-    tertiary = LauncherColorTokens.Pink40,
+    primary = LauncherColorTokens.DefaultAccentSecondary,
+    secondary = LauncherColorTokens.SkySlateMuted,
+    tertiary = LauncherColorTokens.NightSkySurface,
+    background = LauncherColorTokens.Background.SkyStop0,
+    surface = LauncherColorTokens.DarkInk,
+    onPrimary = LauncherColorTokens.DarkInk,
+    onBackground = LauncherColorTokens.White,
+    onSurface = LauncherColorTokens.White,
     error = LauncherColorTokens.ErrorStrong,
 )
 
@@ -54,12 +59,14 @@ fun DomreiLauncherTheme(
         else -> LightColorScheme
     }
 
-    val colorScheme = baseScheme.copy(
-        primary = launcherColors.accent,
-        onPrimary = launcherColors.onAccent,
-        secondary = launcherColors.accentSecondary,
-        error = launcherColors.error,
-    )
+    val colorScheme = remember(baseScheme, launcherColors) {
+        baseScheme.copy(
+            primary = launcherColors.accent,
+            onPrimary = launcherColors.onAccent,
+            secondary = launcherColors.accentSecondary,
+            error = launcherColors.error,
+        )
+    }
 
     val domreiUiColors = remember(launcherColors) {
         DomreiUiColors(

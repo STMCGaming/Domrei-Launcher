@@ -255,6 +255,13 @@ public class SDLEvents {
                 sTextBuf.flip();
                 a0.text().type(SDL_EVENT_TEXT_INPUT).timestamp(nowNs).windowID(winId).text(sTextBuf);
                 return true;
+            } else if (type == 6) {
+                if (p1 > 0 && p2 > 0) {
+                    sLastWindowW = p1;
+                    sLastWindowH = p2;
+                    a0.window().type(SDL_EVENT_WINDOW_RESIZED).timestamp(nowNs).windowID(winId).data1(p1).data2(p2);
+                    return true;
+                }
             }
         }
         return false;

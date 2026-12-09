@@ -11,6 +11,7 @@ import com.domrei.skinview.PartPose
 import com.domrei.skinview.PlayerPose
 import com.domrei.skinview.SkinModel
 import com.domrei.skinview.SkinViewerConfig
+import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.max
@@ -67,7 +68,13 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
     private val root = FloatArray(16)
     private val model = FloatArray(16)
     private val mvp = FloatArray(16)
+    private val nametagHeadPos = FloatArray(4)
+    private val nametagWorldPos = FloatArray(4)
+    private val glIntScratch = IntArray(1)
     private var aspect = 1f
+    private var cachedFov = Float.NaN
+    private var cachedAspect = Float.NaN
+    private var cachedZoom = Float.NaN
 
     private val pose = PlayerPose()
     private var animTime = 0f
@@ -112,6 +119,9 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
         nametagDirty = true
         cachedNametagText = null
         lastFrameNanos = 0L
+        cachedFov = Float.NaN
+        cachedAspect = Float.NaN
+        cachedZoom = Float.NaN
 
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthFunc(GLES20.GL_LEQUAL)
@@ -152,13 +162,19 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
         }
 
         // --- camera ---
-        val halfFov = Math.toRadians(cfg.fieldOfView / 2.0).toFloat()
-        val t = tan(halfFov)
-        val fitDistance = max(MODEL_HALF_EXTENT / t, MODEL_HALF_EXTENT / (t * aspect)) + MODEL_DEPTH_MARGIN
-        val distance = fitDistance / zoom.coerceAtLeast(0.01f)
-        Matrix.perspectiveM(proj, 0, cfg.fieldOfView, aspect, 1f, 1000f)
-        Matrix.setLookAtM(view, 0, 0f, 0f, distance, 0f, 0f, 0f, 0f, 1f, 0f)
-        Matrix.multiplyMM(viewProj, 0, proj, 0, view, 0)
+        val clampedZoom = zoom.coerceAtLeast(0.01f)
+        if (cfg.fieldOfView != cachedFov || aspect != cachedAspect || clampedZoom != cachedZoom) {
+            cachedFov = cfg.fieldOfView
+            cachedAspect = aspect
+            cachedZoom = clampedZoom
+            val halfFov = Math.toRadians(cfg.fieldOfView / 2.0).toFloat()
+            val t = tan(halfFov)
+            val fitDistance = max(MODEL_HALF_EXTENT / t, MODEL_HALF_EXTENT / (t * aspect)) + MODEL_DEPTH_MARGIN
+            val distance = fitDistance / clampedZoom
+            Matrix.perspectiveM(proj, 0, cfg.fieldOfView, aspect, 1f, 1000f)
+            Matrix.setLookAtM(view, 0, 0f, 0f, distance, 0f, 0f, 0f, 0f, 1f, 0f)
+            Matrix.multiplyMM(viewProj, 0, proj, 0, view, 0)
+        }
 
         val yaw = userYaw + autoYaw
         currentYaw = yaw
@@ -203,7 +219,7 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
             GLES20.glUniform1f(uOpaque, 0f)
             GLES20.glDisable(GLES20.GL_CULL_FACE)
             partMatrix(pose.cape, 0f, 24f, -2f, 0f, -8f, 0.5f, extraX = PlayerPose.DEFAULT_CAPE_ANGLE, flip = true)
-            draw(meshes.cape)
+            drawBuffer(meshes.cape.buffer, meshes.cape.vertexCount)
         }
 
         // --- pass 3: outer layer (alpha blended, double sided) ---
@@ -230,14 +246,16 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
 
             // Head pivot is at y=24, head box extends +8 to y=32. Center nametag with neat margin above head:
             val tagCenterY = 32.5f + (tagHeight / 2f) + 0.8f
-            val headTop = floatArrayOf(pose.head.x, tagCenterY + pose.head.y, pose.head.z, 1f)
-            val worldPos = FloatArray(4)
-            Matrix.multiplyMV(worldPos, 0, root, 0, headTop, 0)
+            nametagHeadPos[0] = pose.head.x
+            nametagHeadPos[1] = tagCenterY + pose.head.y
+            nametagHeadPos[2] = pose.head.z
+            nametagHeadPos[3] = 1f
+            Matrix.multiplyMV(nametagWorldPos, 0, root, 0, nametagHeadPos, 0)
 
             Matrix.setIdentityM(model, 0)
-            Matrix.translateM(model, 0, worldPos[0], worldPos[1], worldPos[2])
+            Matrix.translateM(model, 0, nametagWorldPos[0], nametagWorldPos[1], nametagWorldPos[2])
             Matrix.scaleM(model, 0, tagWidth, tagHeight, 1f)
-            draw(nametagMesh)
+            drawBuffer(nametagMesh.buffer, nametagMesh.vertexCount)
         }
 
         GLES20.glDisableVertexAttribArray(aPos)
@@ -252,22 +270,22 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
         val leftArm = if (slim) set.leftArmSlim else set.leftArm
 
         if (shown(cfgParts.head) && pose.head.visible) {
-            partMatrix(pose.head, 0f, 24f, 0f, 0f, 4f, 0f); draw(set.head)
+            partMatrix(pose.head, 0f, 24f, 0f, 0f, 4f, 0f); drawBuffer(set.head.buffer, set.head.vertexCount)
         }
         if (shown(cfgParts.body) && pose.body.visible) {
-            partMatrix(pose.body, 0f, 24f, 0f, 0f, -6f, 0f); draw(set.body)
+            partMatrix(pose.body, 0f, 24f, 0f, 0f, -6f, 0f); drawBuffer(set.body.buffer, set.body.vertexCount)
         }
         if (shown(cfgParts.rightArm) && pose.rightArm.visible) {
-            partMatrix(pose.rightArm, -5f, 22f, 0f, -armOffset, -4f, 0f); draw(rightArm)
+            partMatrix(pose.rightArm, -5f, 22f, 0f, -armOffset, -4f, 0f); drawBuffer(rightArm.buffer, rightArm.vertexCount)
         }
         if (shown(cfgParts.leftArm) && pose.leftArm.visible) {
-            partMatrix(pose.leftArm, 5f, 22f, 0f, armOffset, -4f, 0f); draw(leftArm)
+            partMatrix(pose.leftArm, 5f, 22f, 0f, armOffset, -4f, 0f); drawBuffer(leftArm.buffer, leftArm.vertexCount)
         }
         if (shown(cfgParts.rightLeg) && pose.rightLeg.visible) {
-            partMatrix(pose.rightLeg, -1.9f, 12f, 0f, 0f, -6f, 0f); draw(set.rightLeg)
+            partMatrix(pose.rightLeg, -1.9f, 12f, 0f, 0f, -6f, 0f); drawBuffer(set.rightLeg.buffer, set.rightLeg.vertexCount)
         }
         if (shown(cfgParts.leftLeg) && pose.leftLeg.visible) {
-            partMatrix(pose.leftLeg, 1.9f, 12f, 0f, 0f, -6f, 0f); draw(set.leftLeg)
+            partMatrix(pose.leftLeg, 1.9f, 12f, 0f, 0f, -6f, 0f); drawBuffer(set.leftLeg.buffer, set.leftLeg.vertexCount)
         }
     }
 
@@ -299,11 +317,10 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
         if (radians != 0f) Matrix.rotateM(m, 0, Math.toDegrees(radians.toDouble()).toFloat(), x, y, z)
     }
 
-    private fun draw(mesh: BoxMesh) {
+    private fun drawBuffer(b: FloatBuffer, vertexCount: Int) {
         Matrix.multiplyMM(mvp, 0, viewProj, 0, model, 0)
         GLES20.glUniformMatrix4fv(uMVP, 1, false, mvp, 0)
         GLES20.glUniformMatrix4fv(uModel, 1, false, model, 0)
-        val b = mesh.buffer
         b.position(0)
         GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, BoxMesh.STRIDE_BYTES, b)
         b.position(3)
@@ -311,22 +328,7 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
         b.position(5)
         GLES20.glVertexAttribPointer(aNormal, 3, GLES20.GL_FLOAT, false, BoxMesh.STRIDE_BYTES, b)
         b.position(0)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertexCount)
-    }
-
-    private fun draw(mesh: BillboardMesh) {
-        Matrix.multiplyMM(mvp, 0, viewProj, 0, model, 0)
-        GLES20.glUniformMatrix4fv(uMVP, 1, false, mvp, 0)
-        GLES20.glUniformMatrix4fv(uModel, 1, false, model, 0)
-        val b = mesh.buffer
-        b.position(0)
-        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, BoxMesh.STRIDE_BYTES, b)
-        b.position(3)
-        GLES20.glVertexAttribPointer(aUV, 2, GLES20.GL_FLOAT, false, BoxMesh.STRIDE_BYTES, b)
-        b.position(5)
-        GLES20.glVertexAttribPointer(aNormal, 3, GLES20.GL_FLOAT, false, BoxMesh.STRIDE_BYTES, b)
-        b.position(0)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertexCount)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertexCount)
     }
 
     private fun uploadTexturesIfNeeded() {
@@ -341,6 +343,7 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
         val tagText = config.nameTag
         if (tagText != cachedNametagText) {
             cachedNametagText = tagText
+            nametagBitmap?.recycle()
             nametagBitmap = if (tagText.isNullOrBlank()) null else NametagGenerator.create(tagText)
             nametagDirty = true
         }
@@ -349,21 +352,26 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
             val bmp = nametagBitmap
             nametagAspect = if (bmp != null && bmp.height > 0) bmp.width.toFloat() / bmp.height else 1f
             nametagTex = upload(nametagTex, bmp, filter = GLES20.GL_LINEAR)
+            bmp?.recycle()
+            nametagBitmap = null
         }
     }
 
     private fun upload(existing: Int, bitmap: Bitmap?, filter: Int = GLES20.GL_NEAREST): Int {
-        if (existing != 0) GLES20.glDeleteTextures(1, intArrayOf(existing), 0)
+        if (existing != 0) {
+            glIntScratch[0] = existing
+            GLES20.glDeleteTextures(1, glIntScratch, 0)
+        }
         if (bitmap == null || bitmap.isRecycled) return 0
-        val ids = IntArray(1)
-        GLES20.glGenTextures(1, ids, 0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+        GLES20.glGenTextures(1, glIntScratch, 0)
+        val texId = glIntScratch[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, filter)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, filter)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-        return ids[0]
+        return texId
     }
 
     /** All meshes, built once. UVs are in 64-pixel base units so HD skins work too. */
@@ -412,22 +420,30 @@ internal class SkinRenderer : GLSurfaceView.Renderer {
             val shader = GLES20.glCreateShader(type)
             GLES20.glShaderSource(shader, src)
             GLES20.glCompileShader(shader)
-            val status = IntArray(1)
-            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
-            if (status[0] == 0) {
+            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, glIntScratch, 0)
+            if (glIntScratch[0] == 0) {
                 val log = GLES20.glGetShaderInfoLog(shader)
                 GLES20.glDeleteShader(shader)
                 error("Shader compile failed: $log")
             }
             return shader
         }
+        val vsShader = compile(GLES20.GL_VERTEX_SHADER, vs)
+        val fsShader = compile(GLES20.GL_FRAGMENT_SHADER, fs)
         val p = GLES20.glCreateProgram()
-        GLES20.glAttachShader(p, compile(GLES20.GL_VERTEX_SHADER, vs))
-        GLES20.glAttachShader(p, compile(GLES20.GL_FRAGMENT_SHADER, fs))
+        GLES20.glAttachShader(p, vsShader)
+        GLES20.glAttachShader(p, fsShader)
         GLES20.glLinkProgram(p)
-        val status = IntArray(1)
-        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, status, 0)
-        if (status[0] == 0) error("Program link failed: ${GLES20.glGetProgramInfoLog(p)}")
+        GLES20.glDetachShader(p, vsShader)
+        GLES20.glDetachShader(p, fsShader)
+        GLES20.glDeleteShader(vsShader)
+        GLES20.glDeleteShader(fsShader)
+        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, glIntScratch, 0)
+        if (glIntScratch[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(p)
+            GLES20.glDeleteProgram(p)
+            error("Program link failed: $log")
+        }
         return p
     }
 

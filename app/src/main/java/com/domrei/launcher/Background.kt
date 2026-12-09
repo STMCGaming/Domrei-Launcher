@@ -35,6 +35,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
@@ -98,6 +100,16 @@ data class BackgroundConfig(
     val source: BackgroundSource = BackgroundSource.MinecraftSunset(),
 )
 
+/** Selectable entry shown in the Appearance Background dropdown list. */
+@Immutable
+data class BackgroundItem(
+    val id: String,
+    val name: String,
+    val source: BackgroundSource,
+    val isBuiltIn: Boolean = false,
+    val filePath: String? = null,
+)
+
 /**
  * Shared frame-synchronized animation clock in seconds so that real-time blurred UI surfaces
  * (such as the navigation rail) stay 100% in sync with the live background canvas.
@@ -106,6 +118,7 @@ data class BackgroundConfig(
 fun rememberBackgroundTimeState(animationSpeed: Float = 1f): State<Float> {
     val timeSeconds = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(animationSpeed) {
+        if (animationSpeed == 0f) return@LaunchedEffect
         var lastNanos = -1L
         // The scene is slow parallax, so 30 fps is visually identical to 60 fps while
         // halving the cost of redrawing the full-screen background + its blurred copy.
@@ -129,10 +142,6 @@ fun rememberBackgroundTimeState(animationSpeed: Float = 1f): State<Float> {
     }
     return timeSeconds
 }
-
-@Composable
-fun rememberBackgroundTimeSeconds(animationSpeed: Float = 1f): Float =
-    rememberBackgroundTimeState(animationSpeed).value
 
 /**
  * Root background composable for the launcher.
@@ -187,6 +196,12 @@ private class SunsetBrushCache(
     var height: Float = -1f,
     var skyBrush: Brush? = null,
     var horizonBrush: Brush? = null,
+    val farFillPath: Path = Path(),
+    val farRimPath: Path = Path(),
+    val midFillPath: Path = Path(),
+    val midRimPath: Path = Path(),
+    val nearFillPath: Path = Path(),
+    val nearRimPath: Path = Path(),
 )
 
 @Composable
@@ -392,6 +407,8 @@ fun MinecraftSunsetBackground(
             scrollCols = timeSeconds * 0.28f,
             fillColor = LauncherColorTokens.Background.MountainFarFill,
             topRimColor = LauncherColorTokens.Background.MountainFarRim,
+            fillPath = brushCache.farFillPath,
+            rimPath = brushCache.farRimPath,
         )
 
         // 7. Layer 2: Mid-ground Hill Silhouettes + 6 Minecraft Trees (medium parallax)
@@ -404,6 +421,8 @@ fun MinecraftSunsetBackground(
             scrollCols = midScrollCols,
             fillColor = LauncherColorTokens.Background.MountainMidFill,
             topRimColor = LauncherColorTokens.Background.MountainMidRim,
+            fillPath = brushCache.midFillPath,
+            rimPath = brushCache.midRimPath,
         )
         drawMountainTrees(
             heights = midHillHeights,
@@ -425,6 +444,8 @@ fun MinecraftSunsetBackground(
             scrollCols = timeSeconds * 0.95f,
             fillColor = LauncherColorTokens.Background.GroundNearFill,
             topRimColor = LauncherColorTokens.Background.GroundNearRim,
+            fillPath = brushCache.nearFillPath,
+            rimPath = brushCache.nearRimPath,
         )
     }
 }
@@ -578,30 +599,57 @@ private fun DrawScope.drawSteppedTerrain(
     scrollCols: Float,
     fillColor: Color,
     topRimColor: Color,
+    fillPath: Path,
+    rimPath: Path,
 ) {
     val cols = heights.size
+    if (cols == 0) return
     val colWidth = size.width / cols
-    val width = colWidth + 1.2f
     val baseIdx = kotlin.math.floor(scrollCols).toInt()
     val frac = scrollCols - baseIdx
+    val rimHeight = block * 0.75f
 
-    for (screenStep in -1..cols) {
-        val leftX = (screenStep - frac) * colWidth
-        val c = (screenStep + baseIdx).mod(cols)
-        val hBlocks = heights[c]
-        val topY = baseY - hBlocks * block
+    fillPath.rewind()
+    rimPath.rewind()
 
-        drawRect(
-            color = fillColor,
-            topLeft = Offset(leftX, topY),
-            size = Size(width, size.height - topY),
-        )
-        drawRect(
-            color = topRimColor,
-            topLeft = Offset(leftX, topY),
-            size = Size(width, block * 0.75f),
-        )
+    val startX = (-1 - frac) * colWidth
+    fillPath.moveTo(startX, size.height)
+
+    var runStartX = startX
+    var runTopY = baseY - heights[(-1 + baseIdx).mod(cols)] * block
+    fillPath.lineTo(startX, runTopY)
+
+    for (screenStep in 0..cols) {
+        val boundaryX = (screenStep - frac) * colWidth
+        val topY = baseY - heights[(screenStep + baseIdx).mod(cols)] * block
+        if (topY != runTopY) {
+            fillPath.lineTo(boundaryX, runTopY)
+            fillPath.lineTo(boundaryX, topY)
+
+            rimPath.moveTo(runStartX, runTopY)
+            rimPath.lineTo(boundaryX, runTopY)
+            rimPath.lineTo(boundaryX, runTopY + rimHeight)
+            rimPath.lineTo(runStartX, runTopY + rimHeight)
+            rimPath.close()
+
+            runStartX = boundaryX
+            runTopY = topY
+        }
     }
+
+    val endX = (cols + 1 - frac) * colWidth
+    fillPath.lineTo(endX, runTopY)
+    fillPath.lineTo(endX, size.height)
+    fillPath.close()
+
+    rimPath.moveTo(runStartX, runTopY)
+    rimPath.lineTo(endX, runTopY)
+    rimPath.lineTo(endX, runTopY + rimHeight)
+    rimPath.lineTo(runStartX, runTopY + rimHeight)
+    rimPath.close()
+
+    drawPath(path = fillPath, color = fillColor)
+    drawPath(path = rimPath, color = topRimColor)
 }
 
 private fun DrawScope.drawMountainTrees(
@@ -707,21 +755,22 @@ private fun CustomImageBackground(
     source: BackgroundSource.Image,
 ) {
     val context = LocalContext.current
-    var bitmap by remember(source) { mutableStateOf<Bitmap?>(null) }
+    var imageBitmap by remember(source) { mutableStateOf<ImageBitmap?>(null) }
     var loadFailed by remember(source) { mutableStateOf(false) }
 
     LaunchedEffect(source) {
         loadFailed = false
-        bitmap = withContext(Dispatchers.IO) {
-            decodeSampledBackgroundBitmap(context, source, maxDimensionPx = 2560)
+        val decoded = withContext(Dispatchers.IO) {
+            decodeSampledBackgroundBitmap(context, source, maxDimensionPx = 2560)?.asImageBitmap()
         }
-        if (bitmap == null) loadFailed = true
+        imageBitmap = decoded
+        if (decoded == null) loadFailed = true
     }
 
-    val bmp = bitmap
+    val bmp = imageBitmap
     if (bmp != null) {
         Image(
-            bitmap = bmp.asImageBitmap(),
+            bitmap = bmp,
             contentDescription = null,
             contentScale = ContentScale.Crop,
             filterQuality = FilterQuality.Medium,

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="game_sidebar_category_display">Display</string>
+    <string name="game_sidebar_category_controls">Controls</string>
+    <string name="game_sidebar_resolution">Resolution</string>
+    <string name="game_sidebar_resolution_value">%1$d%% (%2$dx%3$d)</string>
+    <string name="game_sidebar_fps_display">FPS Display</string>
+    <string name="game_sidebar_hide_controls">Hide</string>
+    <string name="game_sidebar_controls_layout">Controls</string>
+    <string name="game_sidebar_controls_current">Current: %1$s</string>
+    <string name="game_sidebar_controls_none">None</string>
+    <string name="game_sidebar_controls_empty">No control layouts found.</string>
+    <string name="game_fps_badge_format">%1$d FPS</string>
+</resources>

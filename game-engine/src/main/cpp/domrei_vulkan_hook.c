@@ -1,17 +1,25 @@
 #define _GNU_SOURCE
 #include <android/dlext.h>
 #include <android/log.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <link.h>
+#include <malloc.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "DomreiVulkanHook"
@@ -651,4 +659,537 @@ void* domrei_open_custom_vulkan(
 __attribute__((visibility("default")))
 int domrei_was_custom_vulkan_bound(void) {
     return g_custom_driver_loaded;
+}
+
+/* ============================================================================
+ * Native Render-Thread ADPF (PerformanceHintManager) + Scudo Per-Thread Tuning
+ * ============================================================================ */
+
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+
+typedef struct APerformanceHintManager* (*fn_adpf_get_manager)(void);
+typedef struct APerformanceHintSession* (*fn_adpf_create_session)(
+    struct APerformanceHintManager* manager,
+    const int32_t* threadIds,
+    size_t size,
+    int64_t initialTargetWorkDurationNanos
+);
+typedef int (*fn_adpf_update_target)(struct APerformanceHintSession* session, int64_t targetDurationNanos);
+typedef int (*fn_adpf_report_actual)(struct APerformanceHintSession* session, int64_t actualDurationNanos);
+typedef void (*fn_adpf_close_session)(struct APerformanceHintSession* session);
+
+static pthread_mutex_t g_adpf_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool g_adpf_symbols_resolved = false;
+static fn_adpf_get_manager g_fn_adpf_get_manager = NULL;
+static fn_adpf_create_session g_fn_adpf_create_session = NULL;
+static fn_adpf_update_target g_fn_adpf_update_target = NULL;
+static fn_adpf_report_actual g_fn_adpf_report_actual = NULL;
+static fn_adpf_close_session g_fn_adpf_close_session = NULL;
+
+static struct APerformanceHintSession* g_adpf_session = NULL;
+static atomic_int g_adpf_bound_tid_atomic = 0;
+static int64_t g_adpf_target_ns = 16666666LL;
+static int64_t g_adpf_last_post_swap_ns = 0LL;
+static int64_t g_adpf_last_reported_work_ns = 0LL;
+static __thread int32_t tl_adpf_tid = 0;
+
+static pthread_mutex_t g_rebalancer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rebalancer_cond = PTHREAD_COND_INITIALIZER;
+static bool g_rebalancer_started = false;
+static bool g_rebalancer_stop = false;
+static bool g_rebalancer_wake = false;
+static pthread_t g_rebalancer_thread;
+
+static inline int32_t domrei_current_tid_cached(void) {
+    if (__builtin_expect(tl_adpf_tid == 0, 0)) {
+        tl_adpf_tid = (int32_t)syscall(SYS_gettid);
+    }
+    return tl_adpf_tid;
+}
+
+static int64_t domrei_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0LL;
+    }
+    return ((int64_t)ts.tv_sec * 1000000000LL) + (int64_t)ts.tv_nsec;
+}
+
+static void resolve_adpf_symbols_locked(void) {
+    if (g_adpf_symbols_resolved) {
+        return;
+    }
+    g_adpf_symbols_resolved = true;
+    void* androidLib = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
+    if (androidLib == NULL) {
+        androidLib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (androidLib == NULL) {
+        return;
+    }
+    g_fn_adpf_get_manager = (fn_adpf_get_manager)dlsym(androidLib, "APerformanceHint_getManager");
+    g_fn_adpf_create_session = (fn_adpf_create_session)dlsym(androidLib, "APerformanceHint_createSession");
+    g_fn_adpf_update_target = (fn_adpf_update_target)dlsym(androidLib, "APerformanceHint_updateTargetWorkDuration");
+    g_fn_adpf_report_actual = (fn_adpf_report_actual)dlsym(androidLib, "APerformanceHint_reportActualWorkDuration");
+    g_fn_adpf_close_session = (fn_adpf_close_session)dlsym(androidLib, "APerformanceHint_closeSession");
+}
+
+static int64_t clamp_target_ns(int64_t targetNs) {
+    if (targetNs < 2000000LL) return 2000000LL;
+    if (targetNs > 50000000LL) return 50000000LL;
+    return targetNs;
+}
+
+static pthread_once_t g_bigcore_once = PTHREAD_ONCE_INIT;
+static cpu_set_t g_bigcore_set;
+static cpu_set_t g_all_cores_set;
+static bool g_bigcore_available = false;
+static bool g_all_cores_available = false;
+
+static bool read_sysfs_ulong(const char* path, unsigned long* outVal) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = '\0';
+    char* endPtr = NULL;
+    unsigned long v = strtoul(buf, &endPtr, 10);
+    if (endPtr == buf || v == 0UL) {
+        return false;
+    }
+    *outVal = v;
+    return true;
+}
+
+static bool is_known_little_arm_part(unsigned long cpuPart) {
+    switch (cpuPart) {
+        case 0xc05: /* Cortex-A5 */
+        case 0xc07: /* Cortex-A7 */
+        case 0xd01: /* Cortex-A32 */
+        case 0xd03: /* Cortex-A53 */
+        case 0xd04: /* Cortex-A35 */
+        case 0xd05: /* Cortex-A55 */
+        case 0xd46: /* Cortex-A510 */
+        case 0xd80: /* Cortex-A520 */
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Parses /proc/cpuinfo processor & CPU part rows as an Android 14-16 SELinux sysfs fallback. */
+static void read_proc_cpuinfo_scores(unsigned long* scores, unsigned int cpuCount) {
+    FILE* f = fopen("/proc/cpuinfo", "r");
+    if (f == NULL) {
+        return;
+    }
+    char line[256];
+    long currentCpu = -1L;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (strncmp(line, "processor", 9) == 0) {
+            const char* colon = strchr(line, ':');
+            if (colon != NULL) {
+                char* endPtr = NULL;
+                long idx = strtol(colon + 1, &endPtr, 10);
+                currentCpu = (endPtr != colon + 1 && idx >= 0L && (unsigned long)idx < cpuCount) ? idx : -1L;
+            }
+        } else if (currentCpu >= 0L && strncmp(line, "CPU part", 8) == 0) {
+            const char* colon = strchr(line, ':');
+            if (colon != NULL) {
+                char* endPtr = NULL;
+                unsigned long part = strtoul(colon + 1, &endPtr, 0);
+                if (endPtr != colon + 1 && part > 0UL) {
+                    scores[currentCpu] = is_known_little_arm_part(part) ? 100UL : 200UL;
+                }
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void init_bigcore_affinity_once(void) {
+    unsigned long scores[256];
+    memset(scores, 0, sizeof(scores));
+
+    long sysCores = sysconf(_SC_NPROCESSORS_CONF);
+    unsigned int cpuCount = (sysCores > 0L) ? (unsigned int)sysCores : 0U;
+    if (cpuCount > 256U) cpuCount = 256U;
+
+    char pathBuf[256];
+    if (cpuCount == 0U) {
+        while (cpuCount < 256U) {
+            snprintf(pathBuf, sizeof(pathBuf), "/sys/devices/system/cpu/cpu%u/online", cpuCount);
+            if (access(pathBuf, F_OK) == 0) {
+                cpuCount++;
+            } else {
+                snprintf(pathBuf, sizeof(pathBuf), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", cpuCount);
+                if (access(pathBuf, F_OK) != 0) break;
+                cpuCount++;
+            }
+        }
+    }
+
+    CPU_ZERO(&g_all_cores_set);
+    for (unsigned int i = 0U; i < cpuCount && i < (unsigned int)CPU_SETSIZE; i++) {
+        CPU_SET(i, &g_all_cores_set);
+        g_all_cores_available = true;
+    }
+
+    const char* domreiFlag = getenv("DOMREI_BIG_CORE_AFFINITY");
+    const char* pojavFlag = getenv("POJAV_BIG_CORE_AFFINITY");
+    bool domreiOptIn = domreiFlag != NULL &&
+        (strcmp(domreiFlag, "1") == 0 || strcmp(domreiFlag, "true") == 0);
+    bool pojavOptIn = pojavFlag != NULL &&
+        (strcmp(pojavFlag, "1") == 0 || strcmp(pojavFlag, "true") == 0);
+    if (!domreiOptIn && !pojavOptIn) {
+        return;
+    }
+    if (cpuCount < 2U) {
+        return;
+    }
+
+    /* Tier 1 & 2: cpufreq max frequencies (preferred when permitted by SELinux). */
+    unsigned int freqHits = 0U;
+    for (unsigned int i = 0U; i < cpuCount; i++) {
+        unsigned long f = 0UL;
+        snprintf(pathBuf, sizeof(pathBuf), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", i);
+        if (!read_sysfs_ulong(pathBuf, &f)) {
+            snprintf(pathBuf, sizeof(pathBuf), "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_max_freq", i);
+            (void)read_sysfs_ulong(pathBuf, &f);
+        }
+        if (f > 0UL) {
+            scores[i] = f;
+            freqHits++;
+        }
+    }
+
+    /* Tier 3: ARM EAS cpu_capacity node (typically world-readable when cpufreq sysfs is locked). */
+    if (freqHits < cpuCount) {
+        memset(scores, 0, sizeof(scores));
+        unsigned int capHits = 0U;
+        for (unsigned int i = 0U; i < cpuCount; i++) {
+            unsigned long cap = 0UL;
+            snprintf(pathBuf, sizeof(pathBuf), "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
+            if (read_sysfs_ulong(pathBuf, &cap)) {
+                scores[i] = cap;
+                capHits++;
+            }
+        }
+        if (capHits < cpuCount) {
+            /* Tier 4: /proc/cpuinfo ARM core part classification (LITTLE vs big/prime). */
+            memset(scores, 0, sizeof(scores));
+            read_proc_cpuinfo_scores(scores, cpuCount);
+        }
+    }
+
+    unsigned long minScore = 0UL;
+    unsigned long maxScore = 0UL;
+    for (unsigned int i = 0U; i < cpuCount; i++) {
+        if (scores[i] == 0UL) {
+            return;
+        }
+        if (i == 0U || scores[i] < minScore) {
+            minScore = scores[i];
+        }
+        if (scores[i] > maxScore) {
+            maxScore = scores[i];
+        }
+    }
+    if (maxScore <= minScore) {
+        return;
+    }
+
+    CPU_ZERO(&g_bigcore_set);
+    unsigned int bigCount = 0U;
+    for (unsigned int i = 0U; i < cpuCount && i < (unsigned int)CPU_SETSIZE; i++) {
+        if (scores[i] > minScore) {
+            CPU_SET(i, &g_bigcore_set);
+            bigCount++;
+        }
+    }
+    if (bigCount > 0U && bigCount < cpuCount) {
+        g_bigcore_available = true;
+    }
+}
+
+/*
+ * Runs strictly off the render thread: keeps ONLY mainRenderTid pinned to fast big/prime
+ * cores at display priority (-4), while restoring all online cores and normal priority (0)
+ * on any child JVM/worker threads that inherited g_bigcore_set via clone().
+ */
+static void domrei_rebalance_process_threads(int32_t mainRenderTid) {
+    pthread_once(&g_bigcore_once, init_bigcore_affinity_once);
+    if (!g_bigcore_available || !g_all_cores_available || mainRenderTid <= 0) {
+        return;
+    }
+    DIR* dir = opendir("/proc/self/task");
+    if (dir == NULL) {
+        return;
+    }
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+            continue;
+        }
+        char* endPtr = NULL;
+        long parsedTid = strtol(entry->d_name, &endPtr, 10);
+        if (endPtr == entry->d_name || parsedTid <= 0L) {
+            continue;
+        }
+        pid_t tid = (pid_t)parsedTid;
+        cpu_set_t curMask;
+        CPU_ZERO(&curMask);
+        if (sched_getaffinity(tid, sizeof(cpu_set_t), &curMask) != 0) {
+            continue;
+        }
+        if ((int32_t)tid == mainRenderTid) {
+            if (!CPU_EQUAL(&curMask, &g_bigcore_set)) {
+                sched_setaffinity(tid, sizeof(cpu_set_t), &g_bigcore_set);
+            }
+            setpriority(PRIO_PROCESS, tid, -4);
+        } else if (!CPU_EQUAL(&curMask, &g_all_cores_set)) {
+            bool inheritedBigCoreMask = CPU_EQUAL(&curMask, &g_bigcore_set);
+            sched_setaffinity(tid, sizeof(cpu_set_t), &g_all_cores_set);
+            if (inheritedBigCoreMask) {
+                errno = 0;
+                int prio = getpriority(PRIO_PROCESS, tid);
+                if (errno == 0 && prio == -4) {
+                    setpriority(PRIO_PROCESS, tid, 0);
+                }
+            }
+        }
+    }
+    closedir(dir);
+}
+
+static void* domrei_rebalancer_thread_main(void* arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "Domrei-CoreBal");
+    if (g_all_cores_available) {
+        sched_setaffinity(0, sizeof(cpu_set_t), &g_all_cores_set);
+    }
+    setpriority(PRIO_PROCESS, 0, 0);
+
+    for (;;) {
+        int32_t targetTid = atomic_load_explicit(&g_adpf_bound_tid_atomic, memory_order_acquire);
+        if (targetTid > 0) {
+            domrei_rebalance_process_threads(targetTid);
+        }
+
+        pthread_mutex_lock(&g_rebalancer_mutex);
+        if (g_rebalancer_stop) {
+            pthread_mutex_unlock(&g_rebalancer_mutex);
+            break;
+        }
+        if (!g_rebalancer_wake) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            ts.tv_nsec += 500000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&g_rebalancer_cond, &g_rebalancer_mutex, &ts);
+        }
+        bool shouldStop = g_rebalancer_stop;
+        g_rebalancer_wake = false;
+        pthread_mutex_unlock(&g_rebalancer_mutex);
+        if (shouldStop) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void ensure_rebalancer_thread_running(void) {
+    pthread_mutex_lock(&g_rebalancer_mutex);
+    g_rebalancer_stop = false;
+    g_rebalancer_wake = true;
+    if (!g_rebalancer_started) {
+        if (pthread_create(&g_rebalancer_thread, NULL, domrei_rebalancer_thread_main, NULL) == 0) {
+            g_rebalancer_started = true;
+        }
+    } else {
+        pthread_cond_signal(&g_rebalancer_cond);
+    }
+    pthread_mutex_unlock(&g_rebalancer_mutex);
+}
+
+/* Pins the current GL/render thread to fast non-LITTLE CPU cores on heterogeneous SoCs. */
+__attribute__((visibility("default")))
+void domrei_make_bigcore_affine(void) {
+    pthread_once(&g_bigcore_once, init_bigcore_affinity_once);
+    if (!g_bigcore_available) {
+        return;
+    }
+    sched_setaffinity(0, sizeof(cpu_set_t), &g_bigcore_set);
+}
+
+typedef struct domrei_android_native_base_t {
+    int magic;
+    int version;
+    void* reserved[4];
+    void (*incRef)(struct domrei_android_native_base_t* base);
+    void (*decRef)(struct domrei_android_native_base_t* base);
+} domrei_android_native_base_t;
+
+#define DOMREI_ANATIVE_WINDOW_MAGIC \
+    ((((unsigned)'_') << 24) | (((unsigned)'w') << 16) | (((unsigned)'n') << 8) | ((unsigned)'d'))
+
+struct domrei_ANativeWindow_real {
+    domrei_android_native_base_t common;
+    const uint32_t flags;
+    const int minSwapInterval;
+    const int maxSwapInterval;
+    const float xdpi;
+    const float ydpi;
+    intptr_t oem[4];
+    int (*setSwapInterval)(void* window, int interval);
+};
+
+/* Direct ANativeWindow::setSwapInterval hook for non-EGL/OSMesa/Zink frame pacing (Amethyst/Mojo pattern). */
+__attribute__((visibility("default")))
+int domrei_native_window_set_swap_interval(void* nativeWindowPtr, int32_t interval) {
+    if (nativeWindowPtr == NULL) {
+        return -1;
+    }
+    struct domrei_ANativeWindow_real* nw = (struct domrei_ANativeWindow_real*)nativeWindowPtr;
+    if ((unsigned)nw->common.magic != DOMREI_ANATIVE_WINDOW_MAGIC) {
+        return -2;
+    }
+    if (nw->common.version < (int)sizeof(struct domrei_ANativeWindow_real) ||
+        nw->common.version > 512 ||
+        nw->setSwapInterval == NULL) {
+        return -3;
+    }
+    return nw->setSwapInterval(nativeWindowPtr, (int)interval);
+}
+
+static atomic_int g_domrei_fb_width = 1920;
+static atomic_int g_domrei_fb_height = 1080;
+
+static void domrei_gl4es_get_mainfbsize(int* width, int* height) {
+    if (width != NULL) {
+        int w = atomic_load_explicit(&g_domrei_fb_width, memory_order_relaxed);
+        *width = (w > 0) ? w : 1920;
+    }
+    if (height != NULL) {
+        int h = atomic_load_explicit(&g_domrei_fb_height, memory_order_relaxed);
+        *height = (h > 0) ? h : 1080;
+    }
+}
+
+__attribute__((visibility("default")))
+void domrei_gl4es_update_mainfbsize(int32_t width, int32_t height) {
+    if (width > 0) {
+        atomic_store_explicit(&g_domrei_fb_width, (int)width, memory_order_relaxed);
+    }
+    if (height > 0) {
+        atomic_store_explicit(&g_domrei_fb_height, (int)height, memory_order_relaxed);
+    }
+}
+
+__attribute__((visibility("default")))
+void domrei_gl4es_register_callback(void* setGetMainFbSizeFnPtr) {
+    if (setGetMainFbSizeFnPtr == NULL) {
+        return;
+    }
+    typedef void (*fn_set_getmainfbsize)(void (*)(int*, int*));
+    fn_set_getmainfbsize setter = (fn_set_getmainfbsize)setGetMainFbSizeFnPtr;
+    setter(domrei_gl4es_get_mainfbsize);
+}
+
+__attribute__((visibility("default")))
+int domrei_adpf_bind_render_thread(int64_t targetDurationNanos) {
+    (void)targetDurationNanos;
+    typedef int (*fn_mallopt)(int, int);
+    fn_mallopt malloptFn = (fn_mallopt)dlsym(RTLD_DEFAULT, "mallopt");
+    if (malloptFn != NULL) {
+#if defined(M_THREAD_DISABLE_MEM_INIT)
+        malloptFn(M_THREAD_DISABLE_MEM_INIT, 1);
+#else
+        malloptFn(-103, 1);
+#endif
+    }
+
+    int32_t tid = domrei_current_tid_cached();
+    /* Keep main Minecraft/render thread on fast cores with display priority, release background
+     * threads to all online cores off the swap path, and leave CPU frequency scaling to EAS. */
+    setpriority(PRIO_PROCESS, 0, -4); /* THREAD_PRIORITY_DISPLAY */
+    domrei_make_bigcore_affine();
+    atomic_store_explicit(&g_adpf_bound_tid_atomic, tid, memory_order_release);
+
+    pthread_mutex_lock(&g_adpf_mutex);
+    if (g_adpf_session != NULL && g_fn_adpf_close_session != NULL) {
+        g_fn_adpf_close_session(g_adpf_session);
+        g_adpf_session = NULL;
+    }
+    pthread_mutex_unlock(&g_adpf_mutex);
+
+    if (g_bigcore_available && g_all_cores_available) {
+        ensure_rebalancer_thread_running();
+    }
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int domrei_adpf_bind_render_thread_us(int32_t targetDurationMicros) {
+    int64_t targetNs = (targetDurationMicros > 0) ? ((int64_t)targetDurationMicros * 1000LL) : 16666666LL;
+    return domrei_adpf_bind_render_thread(targetNs);
+}
+
+__attribute__((visibility("default")))
+void domrei_adpf_update_target(int64_t targetDurationNanos) {
+    (void)targetDurationNanos;
+}
+
+__attribute__((visibility("default")))
+int domrei_adpf_update_target_us(int32_t targetDurationMicros) {
+    (void)targetDurationMicros;
+    return 1;
+}
+
+__attribute__((visibility("default")))
+void domrei_adpf_report_before_swap(void) {
+}
+
+__attribute__((visibility("default")))
+void domrei_adpf_mark_post_swap(void) {
+}
+
+__attribute__((visibility("default")))
+void domrei_adpf_close(void) {
+    pthread_mutex_lock(&g_adpf_mutex);
+    if (g_adpf_session != NULL && g_fn_adpf_close_session != NULL) {
+        g_fn_adpf_close_session(g_adpf_session);
+    }
+    g_adpf_session = NULL;
+    atomic_store_explicit(&g_adpf_bound_tid_atomic, 0, memory_order_release);
+    g_adpf_last_post_swap_ns = 0LL;
+    g_adpf_last_reported_work_ns = 0LL;
+    pthread_mutex_unlock(&g_adpf_mutex);
+
+    pthread_mutex_lock(&g_rebalancer_mutex);
+    bool wasStarted = g_rebalancer_started;
+    if (wasStarted) {
+        g_rebalancer_stop = true;
+        pthread_cond_signal(&g_rebalancer_cond);
+    }
+    pthread_mutex_unlock(&g_rebalancer_mutex);
+
+    if (wasStarted) {
+        pthread_join(g_rebalancer_thread, NULL);
+        pthread_mutex_lock(&g_rebalancer_mutex);
+        g_rebalancer_started = false;
+        g_rebalancer_stop = false;
+        pthread_mutex_unlock(&g_rebalancer_mutex);
+    }
 }

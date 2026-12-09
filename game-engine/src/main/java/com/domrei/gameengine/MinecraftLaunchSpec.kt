@@ -29,7 +29,8 @@ data class GameLaunchRequest(
     val preferredRuntime: JavaRuntimeVersion? = null,
     val preferredRenderer: RendererType? = null,
     val preferredRendererDescriptorId: String? = null,
-    val requestMaxRefreshRate: Boolean = true,
+    val ignoreNotch: Boolean = false,
+    val useAngle: Boolean = false,
     val useSystemVulkanDriver: Boolean = false,
     val vulkanDriverLibPath: String? = null,
     val vulkanIcdPath: String? = null,
@@ -50,7 +51,7 @@ data class GameLaunchRequest(
 
 /**
  * Complete, resolved launch specification built by DomreiGameEngine from
- * Mojang & Fabric metadata, OpenJDK runtime paths, and MobileGlues / Krypton Wrapper renderer configs.
+ * Mojang & Fabric metadata, OpenJDK runtime paths, and MojoLauncher renderer configs.
  */
 data class MinecraftLaunchSpec(
     val instanceName: String,
@@ -70,17 +71,16 @@ data class MinecraftLaunchSpec(
     val windowWidth: Int = 1920,
     val windowHeight: Int = 1080,
     val resolutionScale: Int = 100,
-    val requestMaxRefreshRate: Boolean = true,
+    val ignoreNotch: Boolean = false,
+    val useAngle: Boolean = false,
     val useSystemVulkanDriver: Boolean = false,
     val vulkanDriverLibPath: String? = null,
     val vulkanIcdPath: String? = null,
     val useSurfaceViewRendering: Boolean = true,
     val sustainedPerformanceMode: Boolean = false,
-    val surfaceVsync: Boolean = false
+    val surfaceVsync: Boolean = false,
+    val targetFps: Int = 260
 ) {
-    val classpathString: String
-        get() = classpathEntries.joinToString(File.pathSeparator) { it.absolutePath }
-
     /**
      * Full command line starting with the OpenJDK `bin/java` executable.
      */

@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Multi-panel control layout blocks -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.5,5.5C4.5,4.95 4.95,4.5 5.5,4.5H10.5C11.05,4.5 11.5,4.95 11.5,5.5V12.5C11.5,13.05 11.05,13.5 10.5,13.5H5.5C4.95,13.5 4.5,13.05 4.5,12.5V5.5Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M14,5.5C14,4.95 14.45,4.5 15,4.5H18.5C19.05,4.5 19.5,4.95 19.5,5.5V9.5C19.5,10.05 19.05,10.5 18.5,10.5H15C14.45,10.5 14,10.05 14,9.5V5.5Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M14,14C14,13.45 14.45,13 15,13H18.5C19.05,13 19.5,13.45 19.5,14V18.5C19.5,19.05 19.05,19.5 18.5,19.5H15C14.45,19.5 14,19.05 14,18.5V14Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.5,16.5C4.5,15.95 4.95,15.5 5.5,15.5H10.5C11.05,15.5 11.5,15.95 11.5,16.5V18.5C11.5,19.05 11.05,19.5 10.5,19.5H5.5C4.95,19.5 4.5,19.05 4.5,18.5V16.5Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+</vector>

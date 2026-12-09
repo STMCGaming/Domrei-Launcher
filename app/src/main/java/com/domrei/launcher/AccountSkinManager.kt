@@ -20,6 +20,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 data class LocalSkinHistoryItem(
@@ -38,12 +40,32 @@ object AccountSkinManager {
     private val capeCache = ConcurrentHashMap<String, Bitmap>()
     private val missingCapeKeys = ConcurrentHashMap.newKeySet<String>()
     private val headImageCache = ConcurrentHashMap<String, ImageBitmap>()
+    private val pixelArtPaint by lazy {
+        Paint().apply {
+            isAntiAlias = false
+            isFilterBitmap = false
+        }
+    }
     private val capeOptionCache = ConcurrentHashMap<String, Bitmap>()
     private val capeOptionPreviewCache = ConcurrentHashMap<String, ImageBitmap>()
     private const val MAX_PICKED_SKIN_FILE_BYTES = 4 * 1024 * 1024
     private const val MAX_MOJANG_SKIN_BYTES = 24 * 1024
     private const val MAX_LOCAL_SKIN_HISTORY = 12
     private const val HISTORY_INDEX_FILE = "history.json"
+
+    /** Shared by every skin/cape path lookup; constructing a Regex per call is surprisingly costly. */
+    private val UNSAFE_FILE_CHARS = Regex("[^a-zA-Z0-9_.-]")
+    private val HEX_DIGITS = "0123456789abcdef".toCharArray()
+
+    /**
+     * Pixel hashes are recomputed when the wardrobe opens to hide the currently equipped skin.
+     * Cached textures are treated as immutable, so a weak identity map avoids re-hashing them on
+     * every composition while still allowing bitmaps to be collected.
+     */
+    private val contentHashCache = Collections.synchronizedMap(WeakHashMap<Bitmap, String>())
+
+    private fun sanitizeFileKey(key: String): String = key.replace(UNSAFE_FILE_CHARS, "_")
+
     @Volatile
     private var cachedDefaultSkin: Bitmap? = null
     @Volatile
@@ -67,9 +89,21 @@ object AccountSkinManager {
         headImageCache.clear()
     }
 
+    private fun invalidateSkinCacheForAccount(account: LauncherAccount) {
+        val key = cacheKey(account)
+        skinCache.remove(key)
+        headImageCache.remove(key)
+    }
+
     private fun invalidateCapeCache() {
         capeCache.clear()
         missingCapeKeys.clear()
+    }
+
+    private fun invalidateCapeCacheForAccount(account: LauncherAccount) {
+        val key = cacheKey(account)
+        capeCache.remove(key)
+        missingCapeKeys.remove(key)
     }
 
     fun isMicrosoftAccount(account: LauncherAccount?): Boolean {
@@ -85,8 +119,7 @@ object AccountSkinManager {
     }
 
     fun getSkinFile(context: Context, key: String): File {
-        val safeKey = key.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
-        return File(getSkinsDirectory(context), "${safeKey}.png")
+        return File(getSkinsDirectory(context), "${sanitizeFileKey(key)}.png")
     }
 
     fun getSkinCandidates(account: LauncherAccount): List<String> {
@@ -108,7 +141,7 @@ object AccountSkinManager {
         if (!isMicrosoftAccount(account) && account.id.isNotBlank()) {
             val previousBitmap = if (hasSkin(context, account)) loadSkin(context, account) else loadDefaultSkin(context)
             val newHash = computeSkinContentHash(normalized)
-            val prevHash = computeSkinContentHash(previousBitmap)
+            val prevHash = computeSkinContentHashCached(previousBitmap)
             if (prevHash != newHash && readLocalSkinHistoryOrder(context, account).isEmpty()) {
                 recordLocalSkinHistoryEntry(context, account, previousBitmap, prevHash)
             }
@@ -125,7 +158,7 @@ object AccountSkinManager {
                 file.writeBytes(bytes)
             }
         }
-        invalidateSkinCache()
+        invalidateSkinCacheForAccount(account)
     }
 
     fun saveSkinBitmapForKey(context: Context, key: String, bitmap: Bitmap) {
@@ -150,12 +183,11 @@ object AccountSkinManager {
         if (account.id.isNotBlank()) {
             runCatching { getOfflineHistoryDirectory(context, account).deleteRecursively() }
         }
-        invalidateSkinCache()
+        invalidateSkinCacheForAccount(account)
     }
 
     private fun getOfflineHistoryDirectory(context: Context, account: LauncherAccount): File {
-        val safeId = account.id.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
-        return File(getSkinsDirectory(context), "history_$safeId")
+        return File(getSkinsDirectory(context), "history_${sanitizeFileKey(account.id)}")
     }
 
     fun computeSkinContentHash(bitmap: Bitmap): String {
@@ -179,7 +211,25 @@ object AccountSkinManager {
             }
             digest.update(rowBytes)
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        val hashBytes = digest.digest()
+        return buildString(hashBytes.size * 2) {
+            for (byte in hashBytes) {
+                val value = byte.toInt() and 0xFF
+                append(HEX_DIGITS[value ushr 4])
+                append(HEX_DIGITS[value and 0x0F])
+            }
+        }
+    }
+
+    /**
+     * Memoized variant for already-loaded skin textures (ui previews/wardrobe). Callers must not
+     * mutate the bitmap in place afterwards; loaded textures are treated as immutable elsewhere too.
+     */
+    fun computeSkinContentHashCached(bitmap: Bitmap): String {
+        contentHashCache[bitmap]?.let { return it }
+        val computed = computeSkinContentHash(bitmap)
+        contentHashCache[bitmap] = computed
+        return computed
     }
 
     private fun readLocalSkinHistoryOrder(context: Context, account: LauncherAccount): List<String> {
@@ -228,7 +278,7 @@ object AccountSkinManager {
         account: LauncherAccount,
     ): List<LocalSkinHistoryItem> = withContext(Dispatchers.IO) {
         if (isMicrosoftAccount(account) || account.id.isBlank()) return@withContext emptyList()
-        val currentHash = computeSkinContentHash(loadSkin(context, account))
+        val currentHash = computeSkinContentHashCached(loadSkin(context, account))
         val historyDir = getOfflineHistoryDirectory(context, account)
         val order = readLocalSkinHistoryOrder(context, account)
         buildList {
@@ -247,21 +297,11 @@ object AccountSkinManager {
     }
 
     fun getCapeFile(context: Context, key: String): File {
-        val safeKey = key.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
-        return File(getSkinsDirectory(context), "${safeKey}_cape.png")
+        return File(getSkinsDirectory(context), "${sanitizeFileKey(key)}_cape.png")
     }
 
     fun getCapeCheckedFile(context: Context, key: String): File {
-        val safeKey = key.replace(Regex("[^a-zA-Z0-9_.-]"), "_")
-        return File(getSkinsDirectory(context), "${safeKey}_cape.checked")
-    }
-
-    fun hasCape(context: Context, account: LauncherAccount): Boolean {
-        if (!isMicrosoftAccount(account)) return false
-        return getSkinCandidates(account).any { key ->
-            val file = getCapeFile(context, key)
-            file.isFile && file.length() > 0
-        }
+        return File(getSkinsDirectory(context), "${sanitizeFileKey(key)}_cape.checked")
     }
 
     fun hasCapeChecked(context: Context, account: LauncherAccount): Boolean {
@@ -270,16 +310,6 @@ object AccountSkinManager {
             val capeFile = getCapeFile(context, key)
             val checkedFile = getCapeCheckedFile(context, key)
             (capeFile.isFile && capeFile.length() > 0) || checkedFile.exists()
-        }
-    }
-
-    fun markCapeChecked(context: Context, account: LauncherAccount) {
-        for (key in getSkinCandidates(account)) {
-            runCatching {
-                val file = getCapeCheckedFile(context, key)
-                file.parentFile?.mkdirs()
-                if (!file.exists()) file.createNewFile()
-            }
         }
     }
 
@@ -306,7 +336,7 @@ object AccountSkinManager {
                 markCapeCheckedForKey(context, key)
             }
         }
-        invalidateCapeCache()
+        invalidateCapeCacheForAccount(account)
     }
 
     fun saveCapeBitmapForKey(context: Context, key: String, bitmap: Bitmap) {
@@ -335,7 +365,7 @@ object AccountSkinManager {
                 }
             }
         }
-        invalidateCapeCache()
+        invalidateCapeCacheForAccount(account)
     }
 
     suspend fun downloadAndSaveCape(context: Context, key: String, url: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -499,17 +529,13 @@ object AccountSkinManager {
         val headSize = 8 * scale
         val output = Bitmap.createBitmap(headSize, headSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val paint = Paint().apply {
-            isAntiAlias = false
-            isFilterBitmap = false
-        }
         val dst = Rect(0, 0, headSize, headSize)
         val faceSrc = Rect(8 * scale, 8 * scale, 16 * scale, 16 * scale)
-        canvas.drawBitmap(skinBitmap, faceSrc, dst, paint)
+        canvas.drawBitmap(skinBitmap, faceSrc, dst, pixelArtPaint)
 
         if (skinBitmap.width >= 48 * scale && skinBitmap.height >= 16 * scale) {
             val hatSrc = Rect(40 * scale, 8 * scale, 48 * scale, 16 * scale)
-            canvas.drawBitmap(skinBitmap, hatSrc, dst, paint)
+            canvas.drawBitmap(skinBitmap, hatSrc, dst, pixelArtPaint)
         }
         return output.asImageBitmap()
     }
@@ -598,15 +624,11 @@ object AccountSkinManager {
         val dstH = 16 * scale
         val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val paint = Paint().apply {
-            isAntiAlias = false
-            isFilterBitmap = false
-        }
         canvas.drawBitmap(
             normalized,
             Rect(1 * scale, 1 * scale, 11 * scale, 17 * scale),
             Rect(0, 0, dstW, dstH),
-            paint,
+            pixelArtPaint,
         )
         return output.asImageBitmap()
     }

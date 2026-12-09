@@ -673,21 +673,35 @@ public class GLFW
     private static java.nio.MappedByteBuffer sInputMmap = null;
     private static int sInputLastReadIdx = 0;
     private static volatile boolean sCursorGrabbed = false;
+    private static long sNextMmapProbeNanos = 0L;
 
     private static void domreiPollInput() {
         try {
             if (sInputMmap == null) {
+                long now = System.nanoTime();
+                if (now < sNextMmapProbeNanos) return;
+                sNextMmapProbeNanos = now + 250_000_000L;
                 String tmpDir = System.getProperty("java.io.tmpdir", "");
                 java.io.File mmapFile = new java.io.File(tmpDir, "domrei_input.mmap");
                 if (!mmapFile.exists()) return;
-                java.io.RandomAccessFile raf = new java.io.RandomAccessFile(mmapFile, "rw");
-                if (raf.length() < 1024) raf.setLength(1024);
-                sInputMmap = raf.getChannel().map(java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, 1024);
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(mmapFile, "rw")) {
+                    if (raf.length() < 1024) raf.setLength(1024);
+                    sInputMmap = raf.getChannel().map(java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, 1024);
+                }
                 sInputMmap.order(java.nio.ByteOrder.LITTLE_ENDIAN);
                 sInputLastReadIdx = sInputMmap.getInt(0);
                 sInputMmap.putInt(8, sCursorGrabbed ? 1 : 0);
             }
             long win = mainContext;
+            if (win != 0L) {
+                int hdrW = sInputMmap.getInt(12);
+                int hdrH = sInputMmap.getInt(16);
+                if (hdrW > 0 && hdrH > 0 && (hdrW != mGLFWWindowWidth || hdrH != mGLFWWindowHeight)) {
+                    org.lwjgl.domrei.DomreiNativeBridge.updateDynamicWindowSize(hdrW, hdrH);
+                    internalChangeMonitorSize(hdrW, hdrH);
+                    internalWindowSizeChanged(win);
+                }
+            }
             int writeIdx = sInputMmap.getInt(0);
             if (writeIdx - sInputLastReadIdx > 32) {
                 sInputLastReadIdx = writeIdx - 32;
@@ -737,6 +751,12 @@ public class GLFW
                 } else if (type == 5) { // EVENT_CHAR
                     if (mGLFWCharCallback != null) {
                         mGLFWCharCallback.invoke(win, p1);
+                    }
+                } else if (type == 6) { // EVENT_WINDOW_RESIZE
+                    if (p1 > 0 && p2 > 0 && (p1 != mGLFWWindowWidth || p2 != mGLFWWindowHeight)) {
+                        org.lwjgl.domrei.DomreiNativeBridge.updateDynamicWindowSize(p1, p2);
+                        internalChangeMonitorSize(p1, p2);
+                        internalWindowSizeChanged(win);
                     }
                 }
             }

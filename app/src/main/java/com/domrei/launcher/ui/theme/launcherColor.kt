@@ -4,6 +4,7 @@ import android.graphics.Color as AndroidColor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
@@ -18,13 +19,11 @@ object LauncherColorTokens {
     val Transparent = Color.Transparent
     const val TransparentArgb = 0x00000000
 
-    // Material Theme baseline fallbacks
-    val Purple80 = Color(0xFFD0BCFF)
-    val PurpleGrey80 = Color(0xFFCCC2DC)
-    val Pink80 = Color(0xFFEFB8C8)
-    val Purple40 = Color(0xFF6650A4)
-    val PurpleGrey40 = Color(0xFF625B71)
-    val Pink40 = Color(0xFF7D5260)
+    // Night-sky Material fallback tokens aligned with Domrei Launcher's brand palette
+    val SkyIceSoft = Color(0xFFB3DAFF)
+    val SkySlateMuted = Color(0xFF8FA7CC)
+    val NightSkySurface = Color(0xFF101B33)
+    val NightSkyDeep = Color(0xFF040711)
 
     // Default user-customizable accent
     val DefaultAccent = Color(0xFF7CC4FF)
@@ -177,57 +176,44 @@ data class LauncherColors(
     val errorBorderStrong: Color,
     val errorBorderSubtle: Color,
 ) {
-    val glassBackdropStops: List<Pair<Float, Color>>
-        get() = listOf(
-            0.0f to glassBackdropTop,
-            0.5f to glassBackdropMid,
-            1.0f to glassBackdropBottom,
-        )
+    val glassBackdropStops: List<Pair<Float, Color>> = listOf(
+        0.0f to glassBackdropTop,
+        0.5f to glassBackdropMid,
+        1.0f to glassBackdropBottom,
+    )
 
-    fun glassBackdropStopsFor(supportsBlur: Boolean): List<Pair<Float, Color>> = if (supportsBlur) {
-        glassBackdropStops
-    } else {
-        listOf(
-            0.0f to progressBackdropLegacyTop,
-            0.5f to progressBackdropLegacyMid,
-            1.0f to progressBackdropLegacyBottom,
-        )
-    }
+    private val glassBackdropLegacyStops: List<Pair<Float, Color>> = listOf(
+        0.0f to progressBackdropLegacyTop,
+        0.5f to progressBackdropLegacyMid,
+        1.0f to progressBackdropLegacyBottom,
+    )
 
-    fun progressBackdropStops(supportsBlur: Boolean): List<Pair<Float, Color>> = if (supportsBlur) {
-        listOf(
-            0.0f to progressBackdropTop,
-            0.5f to progressBackdropMid,
-            1.0f to progressBackdropBottom,
-        )
-    } else {
-        listOf(
-            0.0f to progressBackdropLegacyTop,
-            0.5f to progressBackdropLegacyMid,
-            1.0f to progressBackdropLegacyBottom,
-        )
-    }
+    val panelBorderStops: List<Pair<Float, Color>> = listOf(
+        0.0f to borderHighlightTop,
+        0.5f to borderHighlightMid,
+        1.0f to borderHighlightBottom,
+    )
 
-    val panelBorderStops: List<Pair<Float, Color>>
-        get() = listOf(
-            0.0f to borderHighlightTop,
-            0.5f to borderHighlightMid,
-            1.0f to borderHighlightBottom,
-        )
+    val railBorderStops: List<Pair<Float, Color>> = listOf(
+        0.0f to borderRailTop,
+        0.5f to borderRailMid,
+        1.0f to borderRailBottom,
+    )
 
-    val railBorderStops: List<Pair<Float, Color>>
-        get() = listOf(
-            0.0f to borderRailTop,
-            0.5f to borderRailMid,
-            1.0f to borderRailBottom,
-        )
+    val railDividerStops: List<Pair<Float, Color>> = listOf(
+        0.0f to railDividerTop,
+        0.5f to railDividerMid,
+        1.0f to railDividerBottom,
+    )
 
-    val railDividerStops: List<Pair<Float, Color>>
-        get() = listOf(
-            0.0f to railDividerTop,
-            0.5f to railDividerMid,
-            1.0f to railDividerBottom,
-        )
+    private val glassBackdropBlurBrush: Brush = Brush.verticalGradient(*glassBackdropStops.toTypedArray())
+    private val glassBackdropLegacyBrush: Brush = Brush.verticalGradient(*glassBackdropLegacyStops.toTypedArray())
+    val panelBorderBrush: Brush = Brush.verticalGradient(*panelBorderStops.toTypedArray())
+    val railBorderBrush: Brush = Brush.verticalGradient(*railBorderStops.toTypedArray())
+    val railDividerBrush: Brush = Brush.verticalGradient(*railDividerStops.toTypedArray())
+
+    fun glassBackdropBrush(supportsBlur: Boolean): Brush =
+        if (supportsBlur) glassBackdropBlurBrush else glassBackdropLegacyBrush
 }
 
 fun deriveSecondaryAccent(accent: Color): Color {

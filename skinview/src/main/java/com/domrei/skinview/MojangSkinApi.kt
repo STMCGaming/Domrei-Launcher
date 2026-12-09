@@ -103,7 +103,7 @@ object MojangSkinApi {
                 val decodedBytes = runCatching {
                     android.util.Base64.decode(texturesBase64, android.util.Base64.DEFAULT)
                 }.getOrElse {
-                    java.util.Base64.getDecoder().decode(texturesBase64.replace("\n", "").replace("\r", "").trim())
+                    decodeBase64Fallback(texturesBase64)
                 }
                 val decodedJsonStr = String(decodedBytes, Charsets.UTF_8)
                 val texturesRoot = runCatching { JSONObject(decodedJsonStr).optJSONObject("textures") }.getOrNull()
@@ -192,5 +192,35 @@ object MojangSkinApi {
             Thread.sleep(300)
         }
         return null
+    }
+
+    /**
+     * Pure-Kotlin Base64 decoder used only as a fallback when `android.util.Base64` is unavailable
+     * (e.g., local JVM unit tests) so callers never invoke `java.util.Base64` (API 26+).
+     */
+    private fun decodeBase64Fallback(input: String): ByteArray {
+        val out = ByteArray((input.length * 3) / 4 + 3)
+        var outLen = 0
+        var acc = 0
+        var bits = 0
+        for (i in 0 until input.length) {
+            val code = input[i].code
+            val v = when (code) {
+                in 'A'.code..'Z'.code -> code - 'A'.code
+                in 'a'.code..'z'.code -> code - 'a'.code + 26
+                in '0'.code..'9'.code -> code - '0'.code + 52
+                '+'.code, '-'.code -> 62
+                '/'.code, '_'.code -> 63
+                '='.code -> break
+                else -> continue
+            }
+            acc = (acc shl 6) or v
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out[outLen++] = ((acc ushr bits) and 0xFF).toByte()
+            }
+        }
+        return if (outLen == out.size) out else out.copyOf(outLen)
     }
 }

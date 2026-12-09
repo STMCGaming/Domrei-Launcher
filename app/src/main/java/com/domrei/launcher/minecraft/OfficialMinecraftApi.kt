@@ -1,5 +1,6 @@
 package com.domrei.launcher.minecraft
 
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -19,6 +20,7 @@ enum class MinecraftVersionFilter(val id: String) {
     OLD("old"),
 }
 
+@Immutable
 data class MinecraftVersionEntry(
     val id: String,
     val type: String,
@@ -36,12 +38,14 @@ data class MinecraftVersionEntry(
     }
 }
 
+@Immutable
 data class MinecraftVersionManifest(
     val latestRelease: String,
     val latestSnapshot: String,
     val versions: List<MinecraftVersionEntry>,
 )
 
+@Immutable
 data class FabricLoaderVersionEntry(
     val version: String,
     val maven: String,

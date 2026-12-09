@@ -1,7 +1,6 @@
 package com.domrei.skinview.internal
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class BillboardMeshTest {

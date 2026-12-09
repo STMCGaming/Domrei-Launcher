@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Door frame -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M13,4.5H7.2C5.87,4.5 4.8,5.57 4.8,6.9V17.1C4.8,18.43 5.87,19.5 7.2,19.5H13"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Exit arrow -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M10.5,12H19.5M16.5,8.8L19.8,12L16.5,15.2"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

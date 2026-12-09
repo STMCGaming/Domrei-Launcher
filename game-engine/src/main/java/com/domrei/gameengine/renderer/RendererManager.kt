@@ -21,8 +21,8 @@ import java.net.URL
 import java.util.zip.ZipFile
 
 /**
- * Manages built-in renderers (Krypton Wrapper, GL4ES, Kopper Zink, Freedreno,
- * Panfrost, VirGLRenderer), installed V1/V2 plugin APKs, imported plugin archives,
+ * Manages MojoLauncher built-in renderers (GL4ES, LTW, Zink (Vulkan), Freedreno (KGSL),
+ * Mesa (DRM)), MojoLauncher / FCL / Zalith external plugin APKs & archives,
  * and Amethyst Android LWJGL 3.3.3 / 3.4.1 components.
  */
 class RendererManager(
@@ -77,7 +77,7 @@ class RendererManager(
             if (preferenceFile.isFile) preferenceFile.readText().trim() else null
         }.getOrNull()
         if (savedId.isNullOrBlank()) {
-            return RendererDescriptor.fromBuiltIn(RendererType.KRYPTON_WRAPPER)
+            return RendererDescriptor.fromBuiltIn(RendererType.GL4ES)
         }
         // Fast path: avoid scanning installed PackageManager plugins when a built-in renderer is selected.
         RendererType.builtInRenderers.firstOrNull { it.id.equals(savedId, ignoreCase = true) }?.let {
@@ -291,14 +291,6 @@ class RendererManager(
             ?: RendererConfigOption("default", "Default")
     }
 
-    fun setSelectedRendererConfig(descriptor: RendererDescriptor, configOption: RendererConfigOption) {
-        val file = getConfigFileForRenderer(descriptor.id)
-        runCatching {
-            externalRenderersDir.mkdirs()
-            file.writeText(configOption.id)
-        }
-    }
-
     fun getInstalledPlugins(
         abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi(),
         forcePluginScan: Boolean = false,
@@ -411,7 +403,20 @@ class RendererManager(
 
         val flags = PackageManager.GET_META_DATA or PackageManager.GET_SHARED_LIBRARY_FILES
 
-        // Query both launcher activities and bare ACTION_MAIN intents (like ZalithLauncher2 PluginLoader)
+        // Query installed packages with GET_META_DATA first so every normal APK's metadata
+        // (or intentional null) is known without per-package Binder IPC, then supplement from
+        // launcher/MAIN intent queries for packages that expose plugin metadata via activityInfo.
+        runCatching {
+            val installed = pm.getInstalledPackages(PackageManager.GET_META_DATA)
+            for (pkg in installed) {
+                val pkgName = pkg.packageName
+                if (pkgName == context.packageName || candidateAppInfos.containsKey(pkgName)) continue
+                val appInfo = pkg.applicationInfo ?: continue
+                if ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) continue
+                candidateAppInfos[pkgName] = appInfo
+            }
+        }
+
         for (intent in listOf(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
             Intent(Intent.ACTION_MAIN)
@@ -430,27 +435,20 @@ class RendererManager(
             }
         }
 
-        // Fallback to getInstalledPackages for plugins that declare <meta-data> without MAIN activity
-        runCatching {
-            val installed = pm.getInstalledPackages(PackageManager.GET_META_DATA)
-            for (pkg in installed) {
-                val pkgName = pkg.packageName
-                if (pkgName == context.packageName || candidateAppInfos.containsKey(pkgName)) continue
-                val appInfo = pkg.applicationInfo ?: continue
-                if ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) continue
-                candidateAppInfos[pkgName] = appInfo
-            }
-        }
-
         for ((pkgName, rawAppInfo) in candidateAppInfos) {
             if ((rawAppInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) continue
 
-            val appInfo = if (rawAppInfo.metaData == null) {
-                runCatching { pm.getApplicationInfo(pkgName, PackageManager.GET_META_DATA) }.getOrNull() ?: rawAppInfo
-            } else {
-                rawAppInfo
+            // Discover MojoLauncher external Mesa & Legacy Zink library plugins
+            val mojoPlugin = discoverMojoLibraryPlugin(pkgName, rawAppInfo, pm)
+            if (mojoPlugin != null) {
+                if (loadedPackages.add(pkgName)) {
+                    result.add(mojoPlugin)
+                }
+                continue
             }
-            val metaData = appInfo.metaData ?: continue
+
+            val metaData = rawAppInfo.metaData ?: continue
+            val appInfo = rawAppInfo
 
             // Filter by plugin metadata flags BEFORE loading APK labels/resources.
             val isV2Plugin = metaData.containsKey("fclPlugin_V2")
@@ -605,6 +603,96 @@ class RendererManager(
         )
     }
 
+    private fun discoverMojoLibraryPlugin(
+        pkgName: String,
+        appInfo: ApplicationInfo,
+        pm: PackageManager,
+    ): RendererPlugin? {
+        if (pkgName != MOJO_MESA_PLUGIN_PKG && pkgName != MOJO_ZINK_PLUGIN_PKG) return null
+        val nativeDir = appInfo.nativeLibraryDir?.let(::File)?.takeIf { it.isDirectory } ?: return null
+        val appLabel = runCatching { appInfo.loadLabel(pm).toString() }.getOrNull()?.ifBlank { pkgName } ?: pkgName
+        return when (pkgName) {
+            MOJO_MESA_PLUGIN_PKG -> {
+                val mesaSo = File(nativeDir, "libEGL_mesa.so")
+                if (!mesaSo.isFile) return null
+                RendererPlugin(
+                    id = pkgName,
+                    displayName = "Mesa (DRM, external)",
+                    glLibFileName = "libEGL_mesa.so",
+                    eglLibFileName = "libEGL_mesa.so",
+                    nativeLibDir = nativeDir,
+                    primaryLibFile = mesaSo,
+                    environment = mapOf(
+                        "DOMREI_RENDERER" to "mesa_desktop_ext",
+                        "SDL_OPENGL_LIBRARY" to "mesa_desktop_ext",
+                        "LIB_MESA_NAME" to mesaSo.absolutePath,
+                        "MESA_GLSL_CACHE_DIR" to File(externalRenderersDir, ".cache").apply { mkdirs() }.absolutePath,
+                    ),
+                    sourcePackage = pkgName,
+                    isInstalledApp = true,
+                    summary = "Mojo Mesa plugin ($appLabel)",
+                )
+            }
+            MOJO_ZINK_PLUGIN_PKG -> {
+                val legacySo = File(nativeDir, "libEGL_legacy.so")
+                if (!legacySo.isFile) return null
+                RendererPlugin(
+                    id = pkgName,
+                    displayName = "Legacy Zink (Vulkan)",
+                    glLibFileName = "libEGL_legacy.so",
+                    eglLibFileName = "libEGL_legacy.so",
+                    nativeLibDir = nativeDir,
+                    primaryLibFile = legacySo,
+                    environment = mapOf(
+                        "DOMREI_RENDERER" to "vulkan_legacyzink",
+                        "SDL_OPENGL_LIBRARY" to "vulkan_legacyzink",
+                        "LIB_MESA_NAME" to legacySo.absolutePath,
+                        "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
+                        "GALLIUM_DRIVER" to "zink",
+                        "MESA_GL_VERSION_OVERRIDE" to "4.3",
+                        "MESA_GLSL_VERSION_OVERRIDE" to "460",
+                        "MESA_GLSL_CACHE_DIR" to File(externalRenderersDir, ".cache").apply { mkdirs() }.absolutePath,
+                    ),
+                    sourcePackage = pkgName,
+                    isInstalledApp = true,
+                    summary = "Mojo Legacy Zink plugin ($appLabel)",
+                )
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Resolves an ANGLE EGL + GLES library pair matching MojoLauncher's `GLESProvider`:
+     * checks installed `git.mojo.angle` plugin first, then system ANGLE libraries.
+     */
+    fun resolveAngleLibraries(abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi()): Pair<String, String>? {
+        val context = appContext
+        if (context != null) {
+            runCatching {
+                val pkgInfo = context.packageManager.getPackageInfo(
+                    MOJO_ANGLE_PLUGIN_PKG,
+                    PackageManager.GET_SHARED_LIBRARY_FILES,
+                )
+                val nativeDir = pkgInfo.applicationInfo?.nativeLibraryDir?.let(::File)
+                if (nativeDir != null && nativeDir.isDirectory) {
+                    val egl = File(nativeDir, "libEGL_angle.so")
+                    val gles = File(nativeDir, "libGLESv2_angle.so")
+                    if (egl.isFile && gles.isFile) {
+                        return egl.absolutePath to gles.absolutePath
+                    }
+                }
+            }
+        }
+        val sysDir = if (abi == RuntimeAbi.ARM64 || abi == RuntimeAbi.X86_64) "/system/lib64" else "/system/lib"
+        val sysEgl = File(sysDir, "libEGL_angle.so")
+        val sysGles = File(sysDir, "libGLESv2_angle.so")
+        if (sysEgl.isFile && sysGles.isFile) {
+            return sysEgl.absolutePath to sysGles.absolutePath
+        }
+        return null
+    }
+
     private fun readBundleVersionString(bundle: android.os.Bundle, key: String): String? {
         if (!bundle.containsKey(key)) return null
         @Suppress("DEPRECATION")
@@ -733,7 +821,7 @@ class RendererManager(
             if (preferenceFile.isFile) preferenceFile.readText().trim() else ""
         }.getOrDefault("")
         if (savedId == "plugin:$safeId" || savedId == safeId) {
-            setSelectedRenderer(RendererType.KRYPTON_WRAPPER)
+            setSelectedRenderer(RendererType.GL4ES)
         }
         return deleted
     }
@@ -874,51 +962,11 @@ class RendererManager(
         return finalConfig to rawConfigJson
     }
 
-    fun isRendererInstalled(
-        type: RendererType,
-        abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi()
-    ): Boolean {
-        val extDir = getRendererAbiDir(externalRenderersDir, type, abi)
-        val execDir = getRendererAbiDir(internalExecRenderersDir, type, abi)
-        fun hasMainLib(dir: File): Boolean {
-            val main = File(dir, type.nativeLibFileName)
-            if (!main.isFile || main.length() <= 0L) return false
-            return when (type) {
-                RendererType.KOPPER_ZINK -> File(dir, "libEGL_mesa.so").isFile && File(dir, "libzink_dri.so").isFile
-                RendererType.VIRGL -> File(dir, "libvirgl_test_server.so").isFile
-                else -> true
-            }
-        }
-        return hasMainLib(extDir) || hasMainLib(execDir)
-    }
-
-    fun getRendererNativeFile(
-        type: RendererType,
-        abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi()
-    ): File {
-        val execFile = File(getRendererAbiDir(internalExecRenderersDir, type, abi), type.nativeLibFileName)
-        if (execFile.isFile && execFile.length() > 0L) {
-            return execFile
-        }
-        return File(getRendererAbiDir(externalRenderersDir, type, abi), type.nativeLibFileName)
-    }
-
-    fun buildRendererAarUrl(type: RendererType): String {
-        return when (type) {
-            RendererType.KRYPTON_WRAPPER -> "$DOMREI_LIBS_BASE_URL/${type.aarFileName}"
-            RendererType.MOBILE_GLUES,
-            RendererType.KOPPER_ZINK -> "$ZALITH2_LIBS_BASE_URL/${type.aarFileName}"
-            RendererType.GL4ES,
-            RendererType.FREEDRENO,
-            RendererType.PANFROST,
-            RendererType.VIRGL,
-            RendererType.CUSTOM_PLUGIN -> ""
-        }
-    }
-
     fun buildRendererDirectSoUrl(soFileName: String, abi: RuntimeAbi): String {
-        return "$ZALITH2_JNILIBS_BASE_URL/${abi.androidAbi}/$soFileName"
+        return "$MOJO_JNILIBS_BASE_URL/${abi.androidAbi}/$soFileName"
     }
+
+    fun buildMojoApkUrl(): String = MOJO_RELEASE_APK_URL
 
     fun buildLwjglNativesAarUrl(useLwjgl34: Boolean = false): String {
         val aarName = if (useLwjgl34) LWJGL_341_NATIVES_AAR else LWJGL_NATIVES_AAR
@@ -967,8 +1015,8 @@ class RendererManager(
         descriptor: RendererDescriptor = getSelectedRendererDescriptor(),
         configOption: RendererConfigOption? = null,
         abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi(),
-        mobileGluesConfig: MobileGluesConfig = MobileGluesConfig(),
-        kryptonConfig: KryptonWrapperConfig = KryptonWrapperConfig(),
+        useAngle: Boolean = false,
+        forceVsync: Boolean = false,
         forceReinstall: Boolean = false,
         useLwjgl34: Boolean = false,
         onProgress: (String, Float) -> Unit = { _, _ -> }
@@ -990,13 +1038,13 @@ class RendererManager(
                 )
             }
         }
-        val type = descriptor.builtInType ?: RendererType.KRYPTON_WRAPPER
+        val type = descriptor.builtInType ?: RendererType.GL4ES
         prepareRenderer(
             type = type,
             configOption = effectiveConfig,
             abi = abi,
-            mobileGluesConfig = mobileGluesConfig,
-            kryptonConfig = kryptonConfig,
+            useAngle = useAngle,
+            forceVsync = forceVsync,
             forceReinstall = forceReinstall,
             useLwjgl34 = useLwjgl34,
             onProgress = onProgress
@@ -1098,11 +1146,18 @@ class RendererManager(
             val rendererId = plugin.environment["DOMREI_RENDERER"]
                 ?.takeIf { it.isNotBlank() }
                 ?: plugin.id
+            val shaderCacheDir = File(externalRenderersDir, ".cache").apply { mkdirs() }.absolutePath
             envVars["DOMREI_RENDERER"] = rendererId
             envVars["SDL_OPENGL_LIBRARY"] = rendererId
             envVars["LIBGL_ES"] = "3"
             envVars["LIBGL_EGL"] = resolvedEgl
             envVars["POJAVEXEC_EGL"] = resolvedEgl
+            envVars["MESA_GLSL_CACHE_DIR"] = shaderCacheDir
+            envVars["MESA_SHADER_CACHE_DIR"] = shaderCacheDir
+            envVars["MESA_GLSL_CACHE_DISABLE"] = "false"
+            envVars["MESA_SHADER_CACHE_DISABLE"] = "false"
+            envVars["MESA_GLSL_CACHE_MAX_SIZE"] = "512M"
+            envVars["MESA_SHADER_CACHE_MAX_SIZE"] = "512M"
             if (resolvedEgl.startsWith("/") && File(resolvedEgl).isFile) {
                 envVars["SDL_EGL_LIBRARY"] = resolvedEgl
             }
@@ -1157,15 +1212,15 @@ class RendererManager(
     }
 
     /**
-     * Downloads and extracts the built-in renderer's native `.so` binaries and prepares
+     * Downloads/extracts MojoLauncher's native renderer `.so` binaries and prepares
      * its runtime environment & LWJGL natives for the target ABI.
      */
     suspend fun prepareRenderer(
         type: RendererType = getSelectedRenderer(),
         configOption: RendererConfigOption? = null,
         abi: RuntimeAbi = RuntimeAbi.detectDeviceAbi(),
-        mobileGluesConfig: MobileGluesConfig = MobileGluesConfig(),
-        kryptonConfig: KryptonWrapperConfig = KryptonWrapperConfig(),
+        useAngle: Boolean = false,
+        forceVsync: Boolean = false,
         forceReinstall: Boolean = false,
         useLwjgl34: Boolean = false,
         onProgress: (String, Float) -> Unit = { _, _ -> }
@@ -1174,11 +1229,6 @@ class RendererManager(
         val activeConfig = configOption ?: getSelectedRendererConfig(descriptor)
         val configStateEnv = getEffectiveEnvironment(descriptor)
         val combinedEnv = activeConfig.environment.toMutableMap().apply { putAll(configStateEnv) }
-        val effectiveMgConfig = if (type == RendererType.MOBILE_GLUES) {
-            applyMobileGlEnvToConfig(mobileGluesConfig, combinedEnv)
-        } else {
-            mobileGluesConfig
-        }
 
         runCatching {
             val extAbiDir = getRendererAbiDir(externalRenderersDir, type, abi)
@@ -1213,25 +1263,17 @@ class RendererManager(
                 )
             }.onFailure { if (it is CancellationException) throw it }
 
-            val configFile = when (type) {
-                RendererType.MOBILE_GLUES -> {
-                    val mgDir = File(externalRenderersDir, "mobileglues")
-                    mgDir.mkdirs()
-                    val jsonStr = effectiveMgConfig.toJsonString()
-                    File(mgDir, "mg_config.json").writeText(jsonStr)
-                    File(mgDir, "config.json").apply {
-                        writeText(jsonStr)
-                    }
-                }
-                else -> null
+            val resolvedAngle = if (useAngle && type.supportsAngle) {
+                resolveAngleLibraries(abi)
+            } else {
+                null
             }
 
             val envVars = buildRendererEnvironment(
                 type = type,
                 nativeLibFile = activeLibFile,
-                configFile = configFile,
-                mobileGluesConfig = effectiveMgConfig,
-                kryptonConfig = kryptonConfig
+                anglePaths = resolvedAngle,
+                forceVsync = forceVsync
             ).toMutableMap()
             envVars.putAll(combinedEnv)
             envVars.remove("POJAV_RENDERER")
@@ -1241,9 +1283,16 @@ class RendererManager(
                 nativeLibFile = activeLibFile,
                 lwjglNativesDir = lwjglNativesDir
             ).toMutableMap()
+            if (resolvedAngle != null) {
+                jvmProps["org.lwjgl.egl.libname"] = resolvedAngle.first
+            }
             jvmProps.putAll(activeConfig.jvmProperties)
 
-            val dlopenLibs = resolveBuiltInDlopenOrder(type, activeLibDir, downloadedLibNames)
+            val dlopenLibs = resolveBuiltInDlopenOrder(type, activeLibDir, downloadedLibNames).toMutableList()
+            if (resolvedAngle != null) {
+                dlopenLibs.add(0, resolvedAngle.first)
+                dlopenLibs.add(1, resolvedAngle.second)
+            }
 
             onProgress("${type.displayName} ready", 1f)
 
@@ -1251,63 +1300,13 @@ class RendererManager(
                 type = type,
                 nativeLibFile = activeLibFile,
                 nativeLibDir = activeLibDir,
-                configFile = configFile,
+                configFile = null,
                 environmentVars = envVars,
                 jvmSystemProperties = jvmProps,
                 lwjglNativesDir = lwjglNativesDir,
                 dlopenLibPaths = dlopenLibs
             )
         }.onFailure { if (it is CancellationException) throw it }
-    }
-
-    private fun applyMobileGlEnvToConfig(
-        base: MobileGluesConfig,
-        env: Map<String, String>
-    ): MobileGluesConfig {
-        var result = base
-        when (env["MOBILEGL_BACKEND_TYPE"]) {
-            "ANGLE", "DirectVulkan" -> result = result.copy(enableANGLE = 1)
-            "DirectGLES" -> result = result.copy(enableANGLE = 0)
-        }
-        if (env["MG_ENABLE_ANGLE"] == "1" || env["MOBILEGL_USE_ANGLE"] == "1") {
-            result = result.copy(enableANGLE = 1)
-        } else if (env["MOBILEGL_USE_ANGLE"] == "0") {
-            result = result.copy(enableANGLE = 0)
-        }
-        env["MG_ENABLE_NO_ERROR"]?.toIntOrNull()?.let {
-            result = result.copy(enableNoError = it)
-        }
-        env["MG_MULTIDRAW_MODE"]?.toIntOrNull()?.let {
-            result = result.copy(multidrawMode = it)
-        }
-        env["MG_MAX_GLSL_CACHE_SIZE"]?.toIntOrNull()?.let {
-            result = result.copy(maxGlslCacheSize = it)
-        }
-        env["MG_CUSTOM_GL_VERSION"]?.toIntOrNull()?.let {
-            result = result.copy(customGlVersion = it)
-        }
-        env["MG_FSR1_SETTING"]?.toIntOrNull()?.let {
-            result = result.copy(fsr1Setting = it)
-        }
-        env["MG_ANGLE_DEPTH_CLEAR_FIX"]?.toIntOrNull()?.let {
-            result = result.copy(angleDepthClearFixMode = it)
-        }
-        env["MG_ENABLE_EXT_TIMER_QUERY"]?.toIntOrNull()?.let {
-            result = result.copy(enableExtTimerQuery = it)
-        }
-        env["MG_ENABLE_EXT_COMPUTE"]?.toIntOrNull()?.let {
-            result = result.copy(
-                enableExtComputeShader = it,
-                enableExtGL43 = it
-            )
-        }
-        if (env["MG_ENABLE_EXT_GL43"] == "1") {
-            result = result.copy(enableExtGL43 = 1)
-        }
-        env["MG_ENABLE_EXT_DSA"]?.toIntOrNull()?.let {
-            result = result.copy(enableExtDirectStateAccess = it)
-        }
-        return result
     }
 
     private suspend fun ensureBuiltInRendererBinaries(
@@ -1322,123 +1321,92 @@ class RendererManager(
         val extractedNames = mutableListOf<String>()
 
         when (type) {
-            RendererType.KRYPTON_WRAPPER,
-            RendererType.MOBILE_GLUES -> {
-                val extLibFile = File(extAbiDir, type.nativeLibFileName)
-                if (forceReinstall || !extLibFile.isFile || extLibFile.length() == 0L) {
-                    extLibFile.setWritable(true, true)
-                    val aarFile = File(cacheDir, type.aarFileName)
-                    onProgress("Downloading ${type.displayName} renderer...", 0.1f)
-                    downloadFile(buildRendererAarUrl(type), aarFile) { fraction ->
+            RendererType.GL4ES -> {
+                val extFile = File(extAbiDir, type.nativeLibFileName)
+                if (forceReinstall || !extFile.isFile || extFile.length() == 0L) {
+                    extFile.setWritable(true, true)
+                    onProgress("Downloading ${type.displayName} (${type.nativeLibFileName})...", 0.1f)
+                    downloadFile(buildRendererDirectSoUrl(type.nativeLibFileName, abi), extFile) { fraction ->
                         onProgress(
-                            "Downloading ${type.displayName} (${(fraction * 100).toInt()}%)",
+                            "Downloading ${type.nativeLibFileName} (${(fraction * 100).toInt()}%)",
                             0.1f + fraction * 0.7f
                         )
                     }
-                    onProgress("Extracting ${type.nativeLibFileName} (${abi.androidAbi})...", 0.85f)
-                    extractSoFromAar(
-                        aarFile = aarFile,
-                        entryPath = "jni/${abi.androidAbi}/${type.nativeLibFileName}",
-                        targetFile = extLibFile
-                    )
-                    aarFile.delete()
                 }
-                syncToExecDir(extLibFile, File(execAbiDir, type.nativeLibFileName), forceReinstall)
+                syncToExecDir(extFile, File(execAbiDir, type.nativeLibFileName), forceReinstall)
                 extractedNames += type.nativeLibFileName
             }
 
-            RendererType.KOPPER_ZINK -> {
-                val expectedLibs = listOf(
-                    "libcutils.so",
-                    "libglapi.so",
-                    "libEGL_mesa.so",
-                    "libzink_dri.so",
-                    "libglxshim.so"
-                )
-                val needsAar = forceReinstall || expectedLibs.any { name ->
+            RendererType.LTW,
+            RendererType.ZINK,
+            RendererType.FREEDRENO,
+            RendererType.MESA_DESKTOP -> {
+                val requiredLibs = when (type) {
+                    RendererType.LTW -> listOf("libltw.so")
+                    else -> listOf("libdrm.so", "libgallium_dri.so", "libEGL_mesa.so")
+                }
+                val optionalTurnip = if (type == RendererType.ZINK || type == RendererType.FREEDRENO) {
+                    listOf("libvulkan_freedreno.so")
+                } else {
+                    emptyList()
+                }
+                val needsDownload = forceReinstall || requiredLibs.any { name ->
                     val f = File(extAbiDir, name)
                     !f.isFile || f.length() == 0L
                 }
-                if (needsAar) {
-                    val aarFile = File(cacheDir, type.aarFileName)
-                    onProgress("Downloading ${type.displayName} (Mesa + Zink)...", 0.1f)
-                    downloadFile(buildRendererAarUrl(type), aarFile) { fraction ->
+                if (needsDownload) {
+                    val apkFile = File(cacheDir, MOJO_RELEASE_APK_NAME)
+                    onProgress("Downloading MojoLauncher ${type.displayName} libraries...", 0.1f)
+                    downloadFile(buildMojoApkUrl(), apkFile) { fraction ->
                         onProgress(
                             "Downloading ${type.displayName} (${(fraction * 100).toInt()}%)",
                             0.1f + fraction * 0.65f
                         )
                     }
-                    onProgress("Extracting Kopper Zink libraries (${abi.androidAbi})...", 0.80f)
-                    extractZipEntriesWithPrefix(aarFile, "jni/${abi.androidAbi}/", extAbiDir)
-                    aarFile.delete()
+                    onProgress("Extracting ${type.displayName} (${abi.androidAbi})...", 0.80f)
+                    val prefix = "lib/${abi.androidAbi}/"
+                    val wantNames = (requiredLibs + optionalTurnip).toSet()
+                    extractMatchingZipEntries(apkFile, prefix, wantNames, extAbiDir)
+                    apkFile.delete()
                 }
-                expectedLibs.forEach { name ->
+                (requiredLibs + optionalTurnip).forEach { name ->
                     val extFile = File(extAbiDir, name)
-                    if (extFile.isFile) {
+                    if (extFile.isFile && extFile.length() > 0L) {
                         syncToExecDir(extFile, File(execAbiDir, name), forceReinstall)
                         extractedNames += name
                     }
-                }
-                val execZink = File(execAbiDir, "libzink_dri.so")
-                val zinkAlias = File(execAbiDir, "zink_dri.so")
-                if (execZink.isFile && !zinkAlias.exists()) {
-                    runCatching {
-                        android.system.Os.symlink(execZink.absolutePath, zinkAlias.absolutePath)
-                    }
-                }
-            }
-
-            RendererType.GL4ES,
-            RendererType.FREEDRENO,
-            RendererType.PANFROST,
-            RendererType.VIRGL -> {
-                val requiredLibs = when (type) {
-                    RendererType.VIRGL -> listOf("libOSMesa_2121.so", "libvirgl_test_server.so")
-                    else -> listOf(type.nativeLibFileName)
-                }
-                val totalLibs = requiredLibs.size.coerceAtLeast(1)
-                requiredLibs.forEachIndexed { idx, soName ->
-                    val extFile = File(extAbiDir, soName)
-                    if (forceReinstall || !extFile.isFile || extFile.length() == 0L) {
-                        extFile.setWritable(true, true)
-                        val base = 0.1f + (idx.toFloat() / totalLibs) * 0.7f
-                        val span = 0.7f / totalLibs
-                        onProgress("Downloading ${type.displayName} ($soName)...", base)
-                        downloadFile(buildRendererDirectSoUrl(soName, abi), extFile) { fraction ->
-                            onProgress(
-                                "Downloading $soName (${(fraction * 100).toInt()}%)",
-                                base + fraction * span
-                            )
-                        }
-                    }
-                    syncToExecDir(extFile, File(execAbiDir, soName), forceReinstall)
-                    extractedNames += soName
                 }
             }
 
             RendererType.CUSTOM_PLUGIN -> Unit
         }
 
-        // Best-effort download of Turnip Adreno Vulkan driver for Mesa Zink / Freedreno
-        if (type == RendererType.KOPPER_ZINK || type == RendererType.FREEDRENO) {
-            val turnipName = "libvulkan_freedreno.so"
-            val extTurnip = File(extAbiDir, turnipName)
-            if (!extTurnip.isFile || extTurnip.length() == 0L) {
-                runCatching {
-                    extTurnip.setWritable(true, true)
-                    downloadFile(buildRendererDirectSoUrl(turnipName, abi), extTurnip) { _ -> }
-                }.onFailure {
-                    if (it is CancellationException) throw it
-                    extTurnip.delete()
+        return extractedNames
+    }
+
+    private fun extractMatchingZipEntries(
+        archiveFile: File,
+        prefix: String,
+        names: Set<String>,
+        targetDir: File
+    ): Int {
+        var count = 0
+        ZipFile(archiveFile).use { zip ->
+            for (name in names) {
+                val entry = zip.getEntry("$prefix$name") ?: continue
+                if (entry.isDirectory) continue
+                val outFile = File(targetDir, name)
+                outFile.setWritable(true, true)
+                zip.getInputStream(entry).use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
                 }
-            }
-            if (extTurnip.isFile && extTurnip.length() > 0L) {
-                syncToExecDir(extTurnip, File(execAbiDir, turnipName), forceReinstall)
-                extractedNames += turnipName
+                setReadOnlyExecutable(outFile)
+                count++
             }
         }
-
-        return extractedNames
+        return count
     }
 
     private fun syncToExecDir(extFile: File, execFile: File, forceReinstall: Boolean) {
@@ -1457,15 +1425,8 @@ class RendererManager(
         activeLibDir: File,
         availableLibs: List<String>
     ): List<String> {
-        val preferredOrder = when (type) {
-            RendererType.KOPPER_ZINK -> listOf(
-                "libcutils.so",
-                "libglapi.so",
-                "libEGL_mesa.so",
-                "libzink_dri.so",
-                "libglxshim.so"
-            )
-            RendererType.VIRGL -> listOf("libOSMesa_2121.so", "libvirgl_test_server.so")
+        val preferredOrder = when {
+            type.mesaBased -> listOf("libdrm.so", "libgallium_dri.so", "libEGL_mesa.so")
             else -> emptyList()
         }
         if (preferredOrder.isEmpty()) return emptyList()
@@ -1476,143 +1437,96 @@ class RendererManager(
     }
 
     /**
-     * Builds the environment variables required by each ZalithLauncher2 built-in renderer.
-     * Deliberately omits `POJAV_RENDERER` for Domrei launches (`DOMREI_RENDERER` is used instead)
-     * so Sodium's unsupported-launcher check does not abort game startup.
+     * Builds the environment variables matching MojoLauncher's `GLESRenderSpec` & `MesaRenderSpec`.
+     * Deliberately omits `POJAV_RENDERER` (`DOMREI_RENDERER` is used instead) so Sodium does not
+     * abort startup.
      */
     fun buildRendererEnvironment(
         type: RendererType,
         nativeLibFile: File,
-        configFile: File? = null,
-        mobileGluesConfig: MobileGluesConfig = MobileGluesConfig(),
-        kryptonConfig: KryptonWrapperConfig = KryptonWrapperConfig(),
-        unlockVsync: Boolean = true
+        anglePaths: Pair<String, String>? = null,
+        forceVsync: Boolean = false
     ): Map<String, String> {
         val env = linkedMapOf<String, String>()
         val cacheDir = File(externalRenderersDir, ".cache").apply { mkdirs() }.absolutePath
         when (type) {
-            RendererType.MOBILE_GLUES -> {
-                val mgConfigDir = configFile?.parentFile ?: File(externalRenderersDir, "mobileglues").apply { mkdirs() }
-                env["DOMREI_RENDERER"] = RendererType.MOBILE_GLUES.id
-                env["SDL_OPENGL_LIBRARY"] = "opengles3_mobileglues"
-                env["LIBGL_ES"] = "3"
-                env["LIBGL_EGL"] = type.eglLibFileName
-                env["POJAVEXEC_EGL"] = type.eglLibFileName
-                env["MG_DIR_PATH"] = mgConfigDir.absolutePath
-                env["MG_PLUGIN_PATH"] = nativeLibFile.absolutePath
-                env["MG_MAX_GLSL_CACHE_SIZE"] = mobileGluesConfig.maxGlslCacheSize.toString()
-                env["MG_ENABLE_ANGLE"] = mobileGluesConfig.enableANGLE.toString()
-                env["MG_ENABLE_NO_ERROR"] = mobileGluesConfig.enableNoError.toString()
-                env["MG_MULTIDRAW_MODE"] = mobileGluesConfig.multidrawMode.toString()
-                if (unlockVsync) env["LIBGL_VSYNC"] = "0"
-            }
-            RendererType.KRYPTON_WRAPPER -> {
-                env["DOMREI_RENDERER"] = RendererType.KRYPTON_WRAPPER.id
-                env["SDL_OPENGL_LIBRARY"] = "opengles3"
-                env["LIBGL_GL"] = kryptonConfig.glVersion.toString()
-                env["LIBGL_ES"] = kryptonConfig.glesVersion.toString()
-                env["LIBGL_EGL"] = type.eglLibFileName
-                env["LIBGL_USE_MC_COLOR"] = if (kryptonConfig.useMcColor) "1" else "0"
-                env["LIBGL_NORMALIZE"] = if (kryptonConfig.normalizeNormals) "1" else "0"
-                env["LIBGL_NOERROR"] = if (kryptonConfig.noError) "1" else "0"
-                env["LIBGL_MIPMAP"] = kryptonConfig.mipmapMode.toString()
-                env["LIBGL_VBO"] = if (kryptonConfig.vboEnable) "1" else "0"
-                env["KRYPTON_LIB_PATH"] = nativeLibFile.absolutePath
-                if (unlockVsync) env["LIBGL_VSYNC"] = "0"
-            }
-            RendererType.GL4ES -> {
+            RendererType.GL4ES,
+            RendererType.LTW -> {
+                val glesVersion = if (type == RendererType.LTW) "3" else "2"
                 env["DOMREI_RENDERER"] = type.id
                 env["SDL_OPENGL_LIBRARY"] = type.id
-                env["LIBGL_ES"] = "2"
-                env["LIBGL_EGL"] = type.eglLibFileName
-                env["LIBGL_MIPMAP"] = "3"
+                env["LIBGL_ES"] = glesVersion
                 env["LIBGL_NOERROR"] = "1"
-                env["LIBGL_NOINTOVLHACK"] = "1"
-                env["LIBGL_NORMALIZE"] = "1"
-                if (unlockVsync) env["LIBGL_VSYNC"] = "0"
+                env["force_glsl_extensions_warn"] = "true"
+                env["allow_higher_compat_version"] = "true"
+                env["allow_glsl_extension_directive_midshader"] = "true"
+                if (anglePaths != null) {
+                    env["LIBGL_EGL"] = anglePaths.first
+                    env["LIBGL_GLES"] = anglePaths.second
+                    env["POJAVEXEC_EGL"] = anglePaths.first
+                    env["SDL_EGL_LIBRARY"] = anglePaths.first
+                } else {
+                    env["LIBGL_EGL"] = type.eglLibFileName
+                    env["LIBGL_GLES"] = "libGLESv2.so"
+                }
+                if (type == RendererType.GL4ES) {
+                    env["LIBGL_MIPMAP"] = "3"
+                    env["LIBGL_NOINTOVLHACK"] = "1"
+                    env["LIBGL_NORMALIZE"] = "1"
+                    env["LIBGL_FASTMATH"] = "1"
+                    env["LIBGL_RECYCLEFBO"] = "1"
+                }
+                if (!forceVsync) env["LIBGL_VSYNC"] = "0"
             }
-            RendererType.KOPPER_ZINK -> {
+            RendererType.ZINK,
+            RendererType.FREEDRENO,
+            RendererType.MESA_DESKTOP -> {
                 val rendererDir = nativeLibFile.parentFile
-                val eglMesaFile = File(rendererDir, type.eglLibFileName)
                 env["DOMREI_RENDERER"] = type.id
                 env["SDL_OPENGL_LIBRARY"] = type.id
                 env["LIBGL_ES"] = "3"
                 env["LIBGL_EGL"] = type.eglLibFileName
                 env["POJAVEXEC_EGL"] = type.eglLibFileName
-                if (eglMesaFile.isFile) {
-                    env["SDL_EGL_LIBRARY"] = eglMesaFile.absolutePath
+                if (nativeLibFile.isFile) {
+                    env["SDL_EGL_LIBRARY"] = nativeLibFile.absolutePath
                 }
                 if (rendererDir != null) {
                     env["LIBGL_DRIVERS_PATH"] = rendererDir.absolutePath
                 }
-                env["EGL_LOG_LEVEL"] = "info"
                 env["LIB_MESA_NAME"] = nativeLibFile.absolutePath
                 env["MESA_GLSL_CACHE_DIR"] = cacheDir
+                env["MESA_SHADER_CACHE_DIR"] = cacheDir
                 env["MESA_GLSL_CACHE_DISABLE"] = "false"
+                env["MESA_SHADER_CACHE_DISABLE"] = "false"
                 env["MESA_GLSL_CACHE_MAX_SIZE"] = "512M"
                 env["MESA_SHADER_CACHE_MAX_SIZE"] = "512M"
-                env["MESA_ANDROID_NO_KMS_SWRAST"] = "1"
                 env["MESA_NO_ERROR"] = "1"
                 env["mesa_glthread"] = "true"
-                if (unlockVsync) env["vblank_mode"] = "0"
-                env["GALLIUM_DRIVER"] = "zink"
-                env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
-                env["MESA_GL_VERSION_OVERRIDE"] = "4.6"
-                env["MESA_GLSL_VERSION_OVERRIDE"] = "460"
+                env["MESA_ANDROID_NO_KMS_SWRAST"] = "1"
                 env["force_glsl_extensions_warn"] = "true"
                 env["allow_higher_compat_version"] = "true"
                 env["allow_glsl_extension_directive_midshader"] = "true"
-            }
-            RendererType.FREEDRENO -> {
-                env["DOMREI_RENDERER"] = type.id
-                env["SDL_OPENGL_LIBRARY"] = type.id
-                env["LIB_MESA_NAME"] = nativeLibFile.absolutePath
-                env["MESA_GLSL_CACHE_DIR"] = cacheDir
-                env["MESA_GLSL_CACHE_DISABLE"] = "false"
-                env["MESA_GLSL_CACHE_MAX_SIZE"] = "512M"
-                env["MESA_SHADER_CACHE_MAX_SIZE"] = "512M"
-                env["MESA_NO_ERROR"] = "1"
-                env["mesa_glthread"] = "true"
-                if (unlockVsync) env["vblank_mode"] = "0"
-                env["MESA_LOADER_DRIVER_OVERRIDE"] = "kgsl"
-                env["GALLIUM_DRIVER"] = "freedreno"
-            }
-            RendererType.PANFROST -> {
-                env["DOMREI_RENDERER"] = type.id
-                env["SDL_OPENGL_LIBRARY"] = type.id
-                env["LIB_MESA_NAME"] = nativeLibFile.absolutePath
-                env["MESA_GLSL_CACHE_DIR"] = cacheDir
-                env["MESA_GLSL_CACHE_DISABLE"] = "false"
-                env["MESA_GLSL_CACHE_MAX_SIZE"] = "512M"
-                env["MESA_SHADER_CACHE_MAX_SIZE"] = "512M"
-                env["MESA_NO_ERROR"] = "1"
-                env["mesa_glthread"] = "true"
-                if (unlockVsync) env["vblank_mode"] = "0"
-                env["GALLIUM_DRIVER"] = "panfrost"
-                env["MESA_DISK_CACHE_SINGLE_FILE"] = "1"
-            }
-            RendererType.VIRGL -> {
-                val socketFile = File(externalRenderersDir, ".virgl_test").apply { parentFile?.mkdirs() }
-                env["DOMREI_RENDERER"] = type.id
-                env["SDL_OPENGL_LIBRARY"] = type.id
-                env["LIBGL_ES"] = "3"
-                env["LIB_MESA_NAME"] = nativeLibFile.absolutePath
-                env["MESA_GLSL_CACHE_DIR"] = cacheDir
-                env["MESA_GLSL_CACHE_DISABLE"] = "false"
-                env["MESA_NO_ERROR"] = "1"
-                env["mesa_glthread"] = "true"
-                if (unlockVsync) env["vblank_mode"] = "0"
-                env["GALLIUM_DRIVER"] = "virpipe"
-                env["OSMESA_NO_FLUSH_FRONTBUFFER"] = "1"
-                env["MESA_GL_VERSION_OVERRIDE"] = "4.3"
-                env["MESA_GLSL_VERSION_OVERRIDE"] = "430"
-                env["VTEST_SOCKET_NAME"] = socketFile.absolutePath
+                if (type == RendererType.ZINK) {
+                    env["GALLIUM_DRIVER"] = "zink"
+                    env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
+                    env["MESA_GL_VERSION_OVERRIDE"] = "4.6"
+                    env["MESA_GLSL_VERSION_OVERRIDE"] = "460"
+                } else if (type == RendererType.FREEDRENO) {
+                    env["GALLIUM_DRIVER"] = "freedreno"
+                    env["MESA_LOADER_DRIVER_OVERRIDE"] = "kgsl"
+                }
+                if (!forceVsync) env["vblank_mode"] = "0"
             }
             RendererType.CUSTOM_PLUGIN -> {
                 env["DOMREI_RENDERER"] = type.id
                 env["SDL_OPENGL_LIBRARY"] = type.id
                 env["LIBGL_ES"] = "3"
                 env["LIBGL_EGL"] = type.eglLibFileName
+                env["MESA_GLSL_CACHE_DIR"] = cacheDir
+                env["MESA_SHADER_CACHE_DIR"] = cacheDir
+                env["MESA_GLSL_CACHE_DISABLE"] = "false"
+                env["MESA_SHADER_CACHE_DISABLE"] = "false"
+                env["MESA_SHADER_CACHE_MAX_SIZE"] = "512M"
             }
         }
         return env
@@ -1804,11 +1718,27 @@ class RendererManager(
         }
 
         val bridgeJarFile = File(lwjglJarsDir, "00-domrei-glfw-bridge.jar")
-        runCatching {
-            appContext?.assets?.open("domrei-glfw-bridge.jar")?.use { input ->
-                bridgeJarFile.setWritable(true, true)
-                FileOutputStream(bridgeJarFile).use { output ->
-                    input.copyTo(output, bufferSize = 16 * 1024)
+        val bridgeStampFile = File(lwjglJarsDir, ".domrei_bridge_stamp")
+        val pkgUpdateStamp = runCatching {
+            appContext?.packageManager?.getPackageInfo(appContext.packageName, 0)?.lastUpdateTime?.toString()
+        }.getOrNull()
+        val expectedBridgeStamp = pkgUpdateStamp?.let { "$it:$useLwjgl34" }
+        val bridgeAlreadySynced = expectedBridgeStamp != null &&
+            !forceReinstall &&
+            !sourceChanged &&
+            bridgeJarFile.isFile &&
+            bridgeJarFile.length() > 0L &&
+            runCatching { bridgeStampFile.isFile && bridgeStampFile.readText() == expectedBridgeStamp }.getOrDefault(false)
+        if (!bridgeAlreadySynced) {
+            runCatching {
+                appContext?.assets?.open("domrei-glfw-bridge.jar")?.use { input ->
+                    bridgeJarFile.setWritable(true, true)
+                    FileOutputStream(bridgeJarFile).use { output ->
+                        input.copyTo(output, bufferSize = 16 * 1024)
+                    }
+                    if (expectedBridgeStamp != null) {
+                        bridgeStampFile.writeText(expectedBridgeStamp)
+                    }
                 }
             }
         }
@@ -1952,14 +1882,18 @@ class RendererManager(
     }
 
     companion object {
+        const val MOJO_RELEASE_APK_URL =
+            "https://github.com/MojoLauncher/MojoLauncher/releases/download/justicia-h1/MojoLauncher-release.apk"
+        const val MOJO_JNILIBS_BASE_URL =
+            "https://raw.githubusercontent.com/MojoLauncher/MojoLauncher/v3_openjdk/app_mojo/src/main/jniLibs"
+        private const val MOJO_RELEASE_APK_NAME = "MojoLauncher-release.apk"
+        const val MOJO_MESA_PLUGIN_PKG = "git.mojo.mesa"
+        const val MOJO_ZINK_PLUGIN_PKG = "git.mojo.zink"
+        const val MOJO_ANGLE_PLUGIN_PKG = "git.mojo.angle"
         const val DOMREI_LIBS_BASE_URL =
             "https://raw.githubusercontent.com/STMCGaming/Domrei-Runtimes/main/libs"
         const val DOMREI_ASSETS_BASE_URL =
             "https://raw.githubusercontent.com/STMCGaming/Domrei-Runtimes/main"
-        const val ZALITH2_LIBS_BASE_URL =
-            "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/libs"
-        const val ZALITH2_JNILIBS_BASE_URL =
-            "https://raw.githubusercontent.com/ZalithLauncher/ZalithLauncher2/main/ZalithLauncher/src/main/jniLibs"
         const val AMETHYST_LIBS_BASE_URL =
             "https://raw.githubusercontent.com/AngelAuraMC/Amethyst-Android/v3_openjdk/app_pojavlauncher/libs"
         const val AMETHYST_LWJGL_BASE_URL =

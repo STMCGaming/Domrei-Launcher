@@ -37,12 +37,15 @@ interface RenderHintSessionHandle : AutoCloseable {
 object HyperOsDisplayOptimizer {
 
     /**
-     * Selects the highest-refresh display mode that matches [activeMode]'s physical panel
-     * resolution, avoiding inadvertent WQHD+/FHD+ resolution switches on HyperOS devices.
+     * Selects the best refresh mode at [activeMode]'s physical resolution. A positive
+     * [targetFps] picks the mode closest to the renderer's cap (preferring the higher rate on a
+     * tie) so a 60 FPS cap does not force the panel into 120/144 Hz and waste power/thermal
+     * headroom. A non-positive target keeps the previous "highest refresh" behavior.
      */
     fun selectBestRefreshRateMode(
         modes: List<DisplayModeSpec>,
         activeMode: DisplayModeSpec?,
+        targetFps: Int = 0,
     ): DisplayModeSpec? {
         if (modes.isEmpty()) return activeMode
         val sameResolutionModes = if (
@@ -58,7 +61,15 @@ object HyperOsDisplayOptimizer {
             modes
         }
 
-        val best = sameResolutionModes.maxByOrNull { it.refreshRate } ?: return activeMode
+        val targetRefresh = targetFps.takeIf { it in 30..480 }
+        val best = if (targetRefresh != null) {
+            sameResolutionModes.minWithOrNull(
+                compareBy<DisplayModeSpec> { abs(it.refreshRate - targetRefresh) }
+                    .thenByDescending { it.refreshRate },
+            )
+        } else {
+            sameResolutionModes.maxByOrNull { it.refreshRate }
+        } ?: return activeMode
         if (activeMode != null &&
             activeMode in sameResolutionModes &&
             abs(best.refreshRate - activeMode.refreshRate) < 0.05f
@@ -74,6 +85,19 @@ object HyperOsDisplayOptimizer {
     fun computeTargetFrameDurationNanos(refreshRate: Float): Long {
         val safeHz = refreshRate.takeIf { it.isFinite() && it in 30f..480f } ?: 60f
         return (1_000_000_000.0 / safeHz).toLong().coerceAtLeast(1_000_000L)
+    }
+
+    /**
+     * Selects the ADPF target work duration for the render thread: tracks display refresh cadence
+     * when VSync-paced, or uses a tight high-throughput budget (300 FPS / 3.33 ms) when uncapped
+     * so Android's PID governor keeps big cores and GPU boosted under unlimited FPS.
+     */
+    fun computeAdpfTargetDurationNanos(refreshRate: Float, surfaceVsync: Boolean): Long {
+        return if (surfaceVsync) {
+            computeTargetFrameDurationNanos(refreshRate)
+        } else {
+            3_333_333L
+        }
     }
 
     /**
@@ -129,19 +153,21 @@ object HyperOsDisplayOptimizer {
     }
 
     /**
-     * Configures edge-to-edge rendering and punch-hole / notch cutout extension before `setContentView`.
+     * Configures edge-to-edge rendering and punch-hole / notch cutout mode matching MojoLauncher's
+     * `ignoreNotch` setting before `setContentView`.
      */
     @Suppress("DEPRECATION")
-    fun configureCutoutAndEdgeToEdge(window: Window) {
+    fun configureCutoutAndEdgeToEdge(window: Window, ignoreNotch: Boolean = true) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                } else {
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                layoutInDisplayCutoutMode = when {
+                    !ignoreNotch -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    else -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
         }
@@ -185,95 +211,97 @@ object HyperOsDisplayOptimizer {
     }
 
     /**
-     * Applies or clears the window's high-refresh-rate preference using both `preferredDisplayModeId`
+     * Applies the window's highest-refresh-rate display mode using both `preferredDisplayModeId`
      * and `preferredRefreshRate` so HyperOS 3's RefreshRateService does not cap the app to 60 Hz.
      */
     @Suppress("DEPRECATION")
-    fun applyPreferredRefreshRate(activity: Activity, requestMaxRefreshRate: Boolean): Float {
+    fun applyPreferredRefreshRate(activity: Activity, targetFps: Int = 0): Float {
         val display = resolveActivityDisplay(activity) ?: return 60f
         var resolvedRefreshRate = display.refreshRate.takeIf { it > 0f } ?: 60f
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val activeRaw = display.mode
-            val activeSpec = activeRaw?.let {
-                DisplayModeSpec(
-                    modeId = it.modeId,
-                    physicalWidth = it.physicalWidth,
-                    physicalHeight = it.physicalHeight,
-                    refreshRate = it.refreshRate,
-                )
-            }
-            val supportedSpecs = display.supportedModes.map {
-                DisplayModeSpec(
-                    modeId = it.modeId,
-                    physicalWidth = it.physicalWidth,
-                    physicalHeight = it.physicalHeight,
-                    refreshRate = it.refreshRate,
-                )
-            }
-            if (requestMaxRefreshRate) {
-                val bestMode = selectBestRefreshRateMode(supportedSpecs, activeSpec)
-                if (bestMode != null) {
-                    resolvedRefreshRate = bestMode.refreshRate
-                    activity.window.attributes = activity.window.attributes.apply {
-                        preferredDisplayModeId = bestMode.modeId
-                        preferredRefreshRate = bestMode.refreshRate
-                    }
-                }
-            } else {
-                activity.window.attributes = activity.window.attributes.apply {
-                    preferredDisplayModeId = 0
-                    preferredRefreshRate = 0f
-                }
+        val activeRaw = display.mode
+        val activeSpec = activeRaw?.let {
+            DisplayModeSpec(
+                modeId = it.modeId,
+                physicalWidth = it.physicalWidth,
+                physicalHeight = it.physicalHeight,
+                refreshRate = it.refreshRate,
+            )
+        }
+        val supportedSpecs = display.supportedModes.map {
+            DisplayModeSpec(
+                modeId = it.modeId,
+                physicalWidth = it.physicalWidth,
+                physicalHeight = it.physicalHeight,
+                refreshRate = it.refreshRate,
+            )
+        }
+        val bestMode = selectBestRefreshRateMode(supportedSpecs, activeSpec, targetFps)
+        if (bestMode != null) {
+            resolvedRefreshRate = bestMode.refreshRate
+            val attrs = activity.window.attributes
+            if (attrs.preferredDisplayModeId != bestMode.modeId ||
+                attrs.preferredRefreshRate != bestMode.refreshRate
+            ) {
+                attrs.preferredDisplayModeId = bestMode.modeId
+                attrs.preferredRefreshRate = bestMode.refreshRate
+                activity.window.attributes = attrs
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
-                activity.window.setPreferMinimalPostProcessing(requestMaxRefreshRate)
+                if (!activity.window.attributes.preferMinimalPostProcessing) {
+                    activity.window.setPreferMinimalPostProcessing(true)
+                }
             }
         }
         return resolvedRefreshRate
     }
 
     /**
-     * Hints SurfaceFlinger / HyperOS LTPO VRR with the target frame rate and compatibility mode.
+     * Chooses the frame-rate hint handed to SurfaceFlinger: the smaller of the panel refresh rate
+     * and the renderer's configured FPS cap, so SurfaceFlinger never targets a higher cadence than
+     * the game can sustain. An unset/non-positive cap means "use the panel refresh".
+     */
+    fun computeSurfaceFrameRateHint(
+        refreshRate: Float,
+        surfaceVsync: Boolean,
+        targetFps: Int = 0,
+    ): Float {
+        val refresh = refreshRate.takeIf { it.isFinite() && it >= 30f } ?: return 0f
+        val cap = targetFps.takeIf { it in 30..480 }?.toFloat() ?: return refresh
+        return cap.coerceAtMost(refresh)
+    }
+
+    /**
+     * Configures SurfaceFlinger frame pacing: enforces [refreshRate] fixed-source cadence when
+     * [surfaceVsync] is enabled, and advertises the renderer's real [targetFps] cap otherwise.
+     * Uses `ONLY_IF_SEAMLESS` so repeated focus/resume/display callbacks do not trigger disruptive
+     * display mode switches and the resulting frame drops.
      */
     fun applySurfaceFrameRate(
         surface: Surface,
         refreshRate: Float,
-        requestMaxRefreshRate: Boolean,
         surfaceVsync: Boolean,
+        targetFps: Int = 0,
     ) {
+        val targetHz = computeSurfaceFrameRateHint(refreshRate, surfaceVsync, targetFps)
+        if (targetHz <= 0f) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
-                if (requestMaxRefreshRate && refreshRate >= 60f) {
-                    val compatibility = if (surfaceVsync) {
-                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                    } else {
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
-                    }
-                    surface.setFrameRate(
-                        refreshRate,
-                        compatibility,
-                        Surface.CHANGE_FRAME_RATE_ALWAYS,
-                    )
+                val compatibility = if (surfaceVsync) {
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
                 } else {
-                    surface.setFrameRate(
-                        0f,
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-                        Surface.CHANGE_FRAME_RATE_ALWAYS,
-                    )
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
                 }
+                surface.setFrameRate(
+                    targetHz,
+                    compatibility,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
-                if (requestMaxRefreshRate && refreshRate >= 60f) {
-                    surface.setFrameRate(
-                        refreshRate,
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-                    )
-                } else {
-                    surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-                }
+                surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
             }
         }
     }

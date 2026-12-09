@@ -42,6 +42,7 @@ class SkinView @JvmOverloads constructor(
     var config: SkinViewerConfig = SkinViewerConfig()
         set(value) {
             val old = field
+            if (old == value) return
             field = value
             renderer.config = value
             if (old.initialYaw != value.initialYaw ||
@@ -59,13 +60,6 @@ class SkinView @JvmOverloads constructor(
             updateRenderMode()
             requestRender()
         }
-
-    /** Current camera yaw in degrees (including auto-rotation). */
-    val yaw: Float get() = renderer.currentYaw
-    /** Current camera pitch in degrees. */
-    val pitch: Float get() = renderer.userPitch
-    /** Current zoom factor. */
-    val zoom: Float get() = renderer.zoom
 
     init {
         isOpaque = !transparent
@@ -108,32 +102,12 @@ class SkinView @JvmOverloads constructor(
         requestRender()
     }
 
-    /** Sets the camera directly. `null` keeps the current value. */
-    fun setCamera(yaw: Float? = null, pitch: Float? = null, zoom: Float? = null) {
-        if (yaw != null) {
-            renderer.userYaw = yaw
-            renderer.resetAutoRotation()
-        }
-        if (pitch != null) renderer.userPitch = pitch.coerceIn(-config.maxPitch, config.maxPitch)
-        if (zoom != null) renderer.zoom = zoom.coerceIn(config.minZoom, config.maxZoom)
-        requestRender()
-    }
-
-    /** Restarts the current animation from time 0. */
-    fun restartAnimation() {
-        renderer.restartAnimation()
-        requestRender()
-    }
-
-    fun onResume() = setPaused(false)
-
-    fun onPause() = setPaused(true)
-
     /**
      * Pauses/resumes the GL render thread without tearing down the surface.
      * Used both for lifecycle changes and for temporarily hiding the preview.
      */
     fun setPaused(value: Boolean) {
+        if (isPausedState == value) return
         isPausedState = value
         glThread?.setPaused(value)
     }

@@ -57,9 +57,19 @@ object DomreiJliRunner {
     private const val O_CREAT = 64
     private const val O_APPEND = 1024
 
-    // Android Bionic <malloc.h>: M_BIONIC_SET_HEAP_TAGGING_LEVEL = -204 (0 = M_HEAP_TAGGING_LEVEL_NONE)
-    // Disables ARM64 TBI pointer tag checks so OpenJDK HotSpot (libjvm.so) does not trigger
-    // "Pointer tag for 0x... was truncated" SIGABRT when manipulating upper pointer bits.
+    // Android Bionic <malloc.h> tuning constants:
+    // - M_DECAY_TIME (-100) = 1: avoid synchronous 0ms page purge / mmap fault storms on frame/chunk free
+    // - M_THREAD_DISABLE_MEM_INIT (-103) = 1: skip per-thread Scudo zero-fill overhead
+    // - M_CACHE_COUNT_MAX (-200) / M_CACHE_SIZE_MAX (-201): keep up to 16MB staging buffers cached
+    // - M_TSDS_COUNT_MAX (-202): increase thread-specific Scudo caches across game worker threads
+    // - M_BIONIC_ZERO_INIT (-203) = 0: disable process-wide malloc zero-fill
+    // - M_BIONIC_SET_HEAP_TAGGING_LEVEL (-204) = 0: disable ARM64 TBI heap tagging for HotSpot
+    private const val M_DECAY_TIME = -100
+    private const val M_THREAD_DISABLE_MEM_INIT = -103
+    private const val M_CACHE_COUNT_MAX = -200
+    private const val M_CACHE_SIZE_MAX = -201
+    private const val M_TSDS_COUNT_MAX = -202
+    private const val M_BIONIC_ZERO_INIT = -203
     private const val M_BIONIC_SET_HEAP_TAGGING_LEVEL = -204
     private const val M_HEAP_TAGGING_LEVEL_NONE = 0
 
@@ -94,18 +104,36 @@ object DomreiJliRunner {
 
     /**
      * Marks all `.so` and binary files in `dir` as read+execute and non-writable (`0555`),
-     * satisfying Android 14+ (`targetSdk >= 34`) Dynamic Code Loading security checks.
+     * satisfying Android 14+ (`targetSdk >= 34`) Dynamic Code Loading security checks while
+     * skipping redundant `chmod` syscalls for files that already match `r-x` / read-only.
      */
     fun enforceReadOnlyExecutablePermissions(dir: File) {
         if (!dir.exists()) return
         dir.walkTopDown().forEach { file ->
             if (file.isFile &&
-                (file.name.endsWith(".so") || file.name.contains(".so.") || file.parentFile?.name == "bin")
+                (file.name.endsWith(".so") || file.name.contains(".so.") || file.parentFile?.name == "bin") &&
+                (!file.canRead() || !file.canExecute() || file.canWrite())
             ) {
                 file.setReadable(true, false)
                 file.setExecutable(true, false)
                 file.setWritable(false, false)
             }
+        }
+    }
+
+    /**
+     * Scopes read-only executable enforcement to JRE binary/library directories (`bin`, `lib`, `jre`)
+     * so launches skip walking unrelated JRE documentation/module/data trees.
+     */
+    fun ensureRuntimeReadOnlyExecutablePermissions(execHomeDir: File) {
+        if (!execHomeDir.exists()) return
+        val targets = listOf("bin", "lib", "jre/bin", "jre/lib")
+            .map { File(execHomeDir, it) }
+            .filter { it.exists() }
+        if (targets.isEmpty()) {
+            enforceReadOnlyExecutablePermissions(execHomeDir)
+        } else {
+            targets.forEach { enforceReadOnlyExecutablePermissions(it) }
         }
     }
 
@@ -275,14 +303,18 @@ object DomreiJliRunner {
             }
         }
 
-        // Disable Android Bionic ARM64 TBI heap pointer tagging so OpenJDK HotSpot (libjvm.so)
-        // does not trigger "Pointer tag for 0x... was truncated" when masking upper pointer bits.
-        runCatching {
-            libc.mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE)
-        }
+        // Tune Android Bionic Scudo allocator for low-jitter native LWJGL/GL4ES/Mesa throughput
+        // and disable ARM64 TBI pointer tagging before OpenJDK HotSpot initializes.
+        runCatching { libc.mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE) }
+        runCatching { libc.mallopt(M_DECAY_TIME, 1) }
+        runCatching { libc.mallopt(M_BIONIC_ZERO_INIT, 0) }
+        runCatching { libc.mallopt(M_THREAD_DISABLE_MEM_INIT, 1) }
+        runCatching { libc.mallopt(M_CACHE_COUNT_MAX, 256) }
+        runCatching { libc.mallopt(M_CACHE_SIZE_MAX, 16 * 1024 * 1024) }
+        runCatching { libc.mallopt(M_TSDS_COUNT_MAX, 16) }
 
         // Enforce Android 14/15 DCL read-only permissions on runtime, renderer, dlopen & native .so files
-        enforceReadOnlyExecutablePermissions(spec.runtime.execHomeDir)
+        ensureRuntimeReadOnlyExecutablePermissions(spec.runtime.execHomeDir)
         enforceReadOnlyExecutablePermissions(spec.renderer.nativeLibDir)
         if (spec.renderer.lwjglNativesDir != spec.renderer.nativeLibDir) {
             enforceReadOnlyExecutablePermissions(spec.renderer.lwjglNativesDir)
@@ -334,7 +366,7 @@ object DomreiJliRunner {
             flags = flags,
             onDiagnosticLog = onDiagnosticLog
         )
-        listOf("libcutils.so" to "cutils", "libhardware.so" to "hardware").forEach { (soName, shortName) ->
+        listOf("libcutils.so" to "cutils", "libhardware.so" to "hardware", "libdomrei_vulkan_hook.so" to "domrei_vulkan_hook").forEach { (soName, shortName) ->
             if (preloadCoreLibrary(
                     libdl = libdl,
                     soFileName = soName,
@@ -349,29 +381,39 @@ object DomreiJliRunner {
             }
         }
 
+        val alreadyPreloadedPaths = mutableSetOf<String>()
+
         // Preload OpenJDK shared libraries in dependency order with RTLD_GLOBAL
         for (libName in PRELOAD_ORDER) {
             val candidate = spec.runtime.libraryDirs
                 .map { File(it, libName) }
                 .firstOrNull { it.isFile }
             if (candidate != null) {
-                val handle = libdl.dlopen(candidate.absolutePath, flags)
-                if (handle == null) {
-                    onDiagnosticLog("[DomreiJLI] Note: dlopen(${candidate.name}) -> ${libdl.dlerror()}")
+                val canonical = runCatching { candidate.canonicalPath }.getOrElse { candidate.absolutePath }
+                if (canonical !in alreadyPreloadedPaths) {
+                    val handle = libdl.dlopen(candidate.absolutePath, flags)
+                    if (handle != null) {
+                        alreadyPreloadedPaths += canonical
+                    } else {
+                        onDiagnosticLog("[DomreiJLI] Note: dlopen(${candidate.name}) -> ${libdl.dlerror()}")
+                    }
                 }
             }
         }
 
-        // Preload remaining .so libraries in the JRE library directories
+        // Preload remaining unique .so libraries in the JRE library directories
         spec.runtime.libraryDirs.forEach { dir ->
-            dir.listFiles()?.forEach { file ->
-                if (file.isFile && file.name.endsWith(".so") && file.name !in PRELOAD_ORDER) {
-                    libdl.dlopen(file.absolutePath, flags)
+            dir.listFiles()?.sortedBy { it.name }?.forEach { file ->
+                if (file.isFile && file.name.endsWith(".so")) {
+                    val canonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+                    if (canonical !in alreadyPreloadedPaths) {
+                        if (libdl.dlopen(file.absolutePath, flags) != null) {
+                            alreadyPreloadedPaths += canonical
+                        }
+                    }
                 }
             }
         }
-
-        val alreadyPreloadedPaths = mutableSetOf<String>()
 
         // Preload explicitly declared dependency libraries (plugins, Kopper Zink, VirGL) in exact order
         spec.renderer.dlopenLibPaths.forEach { rawLibPath ->

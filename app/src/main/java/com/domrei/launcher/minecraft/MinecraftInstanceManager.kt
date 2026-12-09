@@ -1,18 +1,16 @@
 package com.domrei.launcher.minecraft
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import com.domrei.launcher.InstanceLoaderType
 import com.domrei.launcher.LauncherInstance
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,6 +31,7 @@ enum class DownloadStageStatus {
     ERROR,
 }
 
+@Immutable
 data class DownloadFileItem(
     val fileName: String,
     val sizeMb: Float,
@@ -40,6 +39,7 @@ data class DownloadFileItem(
     val status: DownloadStageStatus = DownloadStageStatus.WAITING,
 )
 
+@Immutable
 data class InstallProgressSnapshot(
     val progress: Float,
     val currentFileName: String,
@@ -68,11 +68,16 @@ class MinecraftInstanceManager(
     private val instancesIndexFile: File get() = File(instancesDir, "instances.json")
     private val selectedInstanceFile: File get() = File(instancesDir, "selected_instance.txt")
 
-    init {
-        ensureBaseDirectories()
-    }
+    @Volatile
+    private var baseDirectoriesEnsured = false
+
+    private val instanceCacheLock = Any()
+    private var cachedInstances: List<LauncherInstance>? = null
+    private var cachedIndexLength = -1L
+    private var cachedIndexModified = -1L
 
     private fun ensureBaseDirectories() {
+        if (baseDirectoriesEnsured) return
         listOf(
             rootDir,
             instancesDir,
@@ -83,16 +88,29 @@ class MinecraftInstanceManager(
         ).forEach { dir ->
             if (!dir.exists()) dir.mkdirs()
         }
+        baseDirectoriesEnsured = true
     }
 
     fun gameDirFor(instanceId: String): File = File(File(instancesDir, instanceId), "gamedir")
 
     fun loadInstances(): List<LauncherInstance> {
+        val indexFile = instancesIndexFile
+        val indexLength = indexFile.length()
+        val indexModified = indexFile.lastModified()
+        if (indexLength > 0L) {
+            synchronized(instanceCacheLock) {
+                val cached = cachedInstances
+                if (cached != null && indexLength == cachedIndexLength && indexModified == cachedIndexModified) {
+                    return cached
+                }
+            }
+        }
+
         val loaded = LinkedHashMap<String, LauncherInstance>()
 
-        if (instancesIndexFile.isFile) {
+        if (indexFile.isFile) {
             runCatching {
-                val arr = JSONArray(instancesIndexFile.readText(Charsets.UTF_8))
+                val arr = JSONArray(indexFile.readText(Charsets.UTF_8))
                 for (i in 0 until arr.length()) {
                     parseInstanceJson(arr.getJSONObject(i))?.let { inst ->
                         loaded[inst.id] = inst
@@ -116,7 +134,7 @@ class MinecraftInstanceManager(
             }
         }
 
-        val fromIndex = instancesIndexFile.isFile && loaded.isNotEmpty()
+        val fromIndex = indexFile.isFile && loaded.isNotEmpty()
         val bogusIds = loaded.keys.filter { id ->
             id.startsWith("launch_") || id.startsWith("jre_") || id.startsWith("renderer_")
         }
@@ -128,7 +146,13 @@ class MinecraftInstanceManager(
             writeInstancesIndex(loaded.values.toList())
         }
 
-        return if (fromIndex) loaded.values.toList() else loaded.values.sortedByDescending { it.createdAt }
+        val result = if (fromIndex) loaded.values.toList() else loaded.values.sortedByDescending { it.createdAt }
+        synchronized(instanceCacheLock) {
+            cachedInstances = result
+            cachedIndexLength = indexFile.length()
+            cachedIndexModified = indexFile.lastModified()
+        }
+        return result
     }
 
     fun saveInstancesOrder(instances: List<LauncherInstance>) {
@@ -177,7 +201,13 @@ class MinecraftInstanceManager(
         if (!instancesDir.exists()) instancesDir.mkdirs()
         val arr = JSONArray()
         instances.forEach { arr.put(instanceToJson(it)) }
-        writeTextAtomic(instancesIndexFile, arr.toString(2))
+        val indexFile = instancesIndexFile
+        writeTextAtomic(indexFile, arr.toString(2))
+        synchronized(instanceCacheLock) {
+            cachedInstances = instances.toList()
+            cachedIndexLength = indexFile.length()
+            cachedIndexModified = indexFile.lastModified()
+        }
     }
 
     private fun instanceToJson(instance: LauncherInstance): JSONObject = JSONObject().apply {
@@ -369,6 +399,7 @@ class MinecraftInstanceManager(
         includeAssets: Boolean = true,
         onProgress: (VerifyProgressUpdate) -> Unit,
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        ensureBaseDirectories()
         runCatching {
             val isFabric = instance.loaderType == InstanceLoaderType.FABRIC &&
                 !instance.loaderVersion.isNullOrBlank()
@@ -451,12 +482,16 @@ class MinecraftInstanceManager(
 
             val checkedBytes = AtomicLong(0L)
             val missingEntries = Collections.synchronizedList(mutableListOf<ArtifactCheckEntry>())
-            var lastScanEmitMs = 0L
+            val lastScanEmitMs = AtomicLong(0L)
 
             fun reportScan(itemName: String, force: Boolean = false) {
                 val now = System.currentTimeMillis()
-                if (!force && now - lastScanEmitMs < 50L) return
-                lastScanEmitMs = now
+                if (force) {
+                    lastScanEmitMs.set(now)
+                } else {
+                    val prev = lastScanEmitMs.get()
+                    if (now - prev < 50L || !lastScanEmitMs.compareAndSet(prev, now)) return
+                }
                 val done = checkedBytes.get().coerceAtMost(totalBytesPlanned)
                 val fraction = (0.05f + (done.toDouble() / totalBytesPlanned.toDouble()).toFloat() * 0.94f)
                     .coerceIn(0.05f, 0.99f)
@@ -472,23 +507,23 @@ class MinecraftInstanceManager(
             }
 
             reportScan(resolved.parsedVersion.clientJar.displayName, force = true)
-            coroutineScope {
-                val scanSemaphore = Semaphore(16)
-                entries.map { entry ->
-                    async(Dispatchers.IO) {
-                        scanSemaphore.withPermit {
-                            val targetFile = File(rootDir, entry.artifact.relativePath)
-                            val plannedSize = entry.artifact.sizeBytes.coerceAtLeast(entry.fallbackSize)
-                            if (isValidCachedFile(targetFile, entry.artifact.sha1, entry.artifact.sizeBytes)) {
-                                checkedBytes.addAndGet(targetFile.length().coerceAtLeast(plannedSize))
-                            } else {
-                                missingEntries.add(entry)
-                                checkedBytes.addAndGet(plannedSize)
-                            }
-                            reportScan(entry.artifact.displayName)
-                        }
-                    }
-                }.awaitAll()
+            runWorkerPool(entries, maxConcurrency = 16) { entry, workerDigest, workerBuffer ->
+                val targetFile = File(rootDir, entry.artifact.relativePath)
+                val plannedSize = entry.artifact.sizeBytes.coerceAtLeast(entry.fallbackSize)
+                if (isValidCachedFile(
+                        file = targetFile,
+                        expectedSha1 = entry.artifact.sha1,
+                        expectedSize = entry.artifact.sizeBytes,
+                        reusableDigest = workerDigest,
+                        reusableBuffer = workerBuffer,
+                    )
+                ) {
+                    checkedBytes.addAndGet(targetFile.length().coerceAtLeast(plannedSize))
+                } else {
+                    missingEntries.add(entry)
+                    checkedBytes.addAndGet(plannedSize)
+                }
+                reportScan(entry.artifact.displayName)
             }
 
             if (missingEntries.isNotEmpty()) {
@@ -500,12 +535,16 @@ class MinecraftInstanceManager(
                 val downloadStartMs = System.currentTimeMillis()
                 val downloadedBytes = AtomicLong(0L)
                 val completedFiles = AtomicInteger(0)
-                var lastDownloadEmitMs = 0L
+                val lastDownloadEmitMs = AtomicLong(0L)
 
                 fun reportDownload(itemName: String, force: Boolean = false) {
                     val now = System.currentTimeMillis()
-                    if (!force && now - lastDownloadEmitMs < 50L) return
-                    lastDownloadEmitMs = now
+                    if (force) {
+                        lastDownloadEmitMs.set(now)
+                    } else {
+                        val prev = lastDownloadEmitMs.get()
+                        if (now - prev < 50L || !lastDownloadEmitMs.compareAndSet(prev, now)) return
+                    }
                     val dlBytes = downloadedBytes.get().coerceAtLeast(0L)
                     val dlMb = dlBytes / (1024f * 1024f)
                     val totalDlMb = bytesToMb(missingBytesTotal).coerceAtLeast(dlMb)
@@ -532,30 +571,25 @@ class MinecraftInstanceManager(
 
                 reportDownload(missingSnapshot.first().artifact.displayName, force = true)
                 val concurrency = if (missingCount > 16) 16 else 8
-                coroutineScope {
-                    val downloadSemaphore = Semaphore(concurrency)
-                    missingSnapshot.map { entry ->
-                        async(Dispatchers.IO) {
-                            downloadSemaphore.withPermit {
-                                val targetFile = File(rootDir, entry.artifact.relativePath)
-                                downloadArtifactWithRetry(
-                                    artifact = entry.artifact,
-                                    targetFile = targetFile,
-                                    skipInitialCacheCheck = true,
-                                    onBytesDelta = { delta ->
-                                        if (delta > 0L && entry.artifact.sizeBytes <= 0L) {
-                                            downloadedBytes.addAndGet(delta.coerceAtMost(entry.fallbackSize))
-                                        } else {
-                                            downloadedBytes.addAndGet(delta)
-                                        }
-                                        reportDownload(entry.artifact.displayName)
-                                    },
-                                )
-                                completedFiles.incrementAndGet()
-                                reportDownload(entry.artifact.displayName, force = true)
+                runWorkerPool(missingSnapshot, maxConcurrency = concurrency) { entry, workerDigest, workerBuffer ->
+                    val targetFile = File(rootDir, entry.artifact.relativePath)
+                    downloadArtifactWithRetry(
+                        artifact = entry.artifact,
+                        targetFile = targetFile,
+                        skipInitialCacheCheck = true,
+                        reusableDigest = workerDigest,
+                        reusableBuffer = workerBuffer,
+                        onBytesDelta = { delta ->
+                            if (delta > 0L && entry.artifact.sizeBytes <= 0L) {
+                                downloadedBytes.addAndGet(delta.coerceAtMost(entry.fallbackSize))
+                            } else {
+                                downloadedBytes.addAndGet(delta)
                             }
-                        }
-                    }.awaitAll()
+                            reportDownload(entry.artifact.displayName)
+                        },
+                    )
+                    completedFiles.incrementAndGet()
+                    reportDownload(entry.artifact.displayName, force = true)
                 }
 
                 val finalTotalMb = bytesToMb(missingBytesTotal).coerceAtLeast(
@@ -609,6 +643,7 @@ class MinecraftInstanceManager(
         includeAssets: Boolean = true,
         onProgress: (InstallProgressSnapshot) -> Unit,
     ): Result<LauncherInstance> = withContext(Dispatchers.IO) {
+        ensureBaseDirectories()
         val startTimeMs = System.currentTimeMillis()
         val stages = mutableListOf(
             DownloadFileItem("versions/$mcVersion/$mcVersion.json", 0.2f, 0f, DownloadStageStatus.DOWNLOADING),
@@ -640,7 +675,7 @@ class MinecraftInstanceManager(
 
         var totalBytesPlanned = 1L
         val downloadedBytesAtomic = AtomicLong(0L)
-        var lastEmitTimeMs = 0L
+        val lastEmitTimeMs = AtomicLong(0L)
 
         fun emitSnapshot(
             currentFile: String,
@@ -649,8 +684,12 @@ class MinecraftInstanceManager(
             errorMsg: String? = null,
         ) {
             val now = System.currentTimeMillis()
-            if (!force && now - lastEmitTimeMs < 50L) return
-            lastEmitTimeMs = now
+            if (force) {
+                lastEmitTimeMs.set(now)
+            } else {
+                val prev = lastEmitTimeMs.get()
+                if (now - prev < 50L || !lastEmitTimeMs.compareAndSet(prev, now)) return
+            }
 
             val downloaded = downloadedBytesAtomic.get().coerceAtMost(totalBytesPlanned)
             val overallProgress = if (isComplete) {
@@ -918,34 +957,63 @@ class MinecraftInstanceManager(
         result
     }
 
+    private suspend fun <T> runWorkerPool(
+        items: List<T>,
+        maxConcurrency: Int,
+        action: suspend (item: T, workerDigest: MessageDigest, workerBuffer: ByteArray) -> Unit,
+    ) = coroutineScope {
+        if (items.isEmpty()) return@coroutineScope
+        val workerCount = items.size.coerceAtMost(maxConcurrency).coerceAtLeast(1)
+        val nextIndex = AtomicInteger(0)
+        repeat(workerCount) {
+            launch(Dispatchers.IO) {
+                val workerDigest = MessageDigest.getInstance("SHA-1")
+                val workerBuffer = ByteArray(16 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val index = nextIndex.getAndIncrement()
+                    if (index >= items.size) break
+                    action(items[index], workerDigest, workerBuffer)
+                }
+            }
+        }
+    }
+
     private suspend fun downloadBatchConcurrently(
         artifacts: List<DownloadArtifact>,
         concurrency: Int,
         onFileProgress: (artifact: DownloadArtifact, deltaBytes: Long) -> Unit,
-    ) = coroutineScope {
-        val semaphore = Semaphore(concurrency)
-        artifacts.map { artifact ->
-            async(Dispatchers.IO) {
-                semaphore.withPermit {
-                    val targetFile = File(rootDir, artifact.relativePath)
-                    downloadArtifactWithRetry(
-                        artifact = artifact,
-                        targetFile = targetFile,
-                        onBytesDelta = { delta -> onFileProgress(artifact, delta) },
-                    )
-                }
-            }
-        }.awaitAll()
+    ) {
+        runWorkerPool(artifacts, maxConcurrency = concurrency) { artifact, workerDigest, workerBuffer ->
+            val targetFile = File(rootDir, artifact.relativePath)
+            downloadArtifactWithRetry(
+                artifact = artifact,
+                targetFile = targetFile,
+                reusableDigest = workerDigest,
+                reusableBuffer = workerBuffer,
+                onBytesDelta = { delta -> onFileProgress(artifact, delta) },
+            )
+        }
     }
 
     private suspend fun downloadArtifactWithRetry(
         artifact: DownloadArtifact,
         targetFile: File,
         skipInitialCacheCheck: Boolean = false,
+        reusableDigest: MessageDigest? = null,
+        reusableBuffer: ByteArray? = null,
         onBytesDelta: (Long) -> Unit,
     ) {
         // Skip already-valid files on disk
-        if (!skipInitialCacheCheck && isValidCachedFile(targetFile, artifact.sha1, artifact.sizeBytes)) {
+        if (!skipInitialCacheCheck &&
+            isValidCachedFile(
+                file = targetFile,
+                expectedSha1 = artifact.sha1,
+                expectedSize = artifact.sizeBytes,
+                reusableDigest = reusableDigest,
+                reusableBuffer = reusableBuffer,
+            )
+        ) {
             val existingSize = targetFile.length().coerceAtLeast(artifact.sizeBytes)
             if (existingSize > 0L) onBytesDelta(existingSize)
             return
@@ -959,6 +1027,8 @@ class MinecraftInstanceManager(
                     urlString = artifact.url,
                     targetFile = targetFile,
                     expectedSha1 = artifact.sha1,
+                    reusableDigest = reusableDigest,
+                    reusableBuffer = reusableBuffer,
                     onBytesDelta = { delta ->
                         attemptBytesReported += delta
                         onBytesDelta(delta)
@@ -1004,14 +1074,33 @@ class MinecraftInstanceManager(
         file: File,
         expectedSha1: String?,
         expectedSize: Long,
+        reusableDigest: MessageDigest? = null,
+        reusableBuffer: ByteArray? = null,
     ): Boolean {
         if (!file.isFile || file.length() <= 0L) return false
-        if (hasValidDomreiPatchMarker(file)) return true
-        if (expectedSize > 0L && file.length() != expectedSize) return false
-        if (!expectedSha1.isNullOrBlank()) {
-            return computeSha1(file).equals(expectedSha1, ignoreCase = true)
+        val isJar = file.name.endsWith(".jar")
+        val parent = if (isJar) file.parentFile else null
+        val knownMarker = if (parent != null) File(parent, "${file.name}.${DOMREI_PATCH_MARKER_PREFIX}v12") else null
+
+        var computedSha1: String? = null
+        fun sha1(): String {
+            return computedSha1 ?: computeSha1(file, reusableDigest, reusableBuffer).also { computedSha1 = it }
         }
-        return true
+
+        if (knownMarker != null && knownMarker.isFile) {
+            val expectedContent = "${DOMREI_PATCH_MARKER_PREFIX}v12:${sha1()}"
+            if (runCatching { knownMarker.readText().trim().equals(expectedContent, ignoreCase = true) }.getOrDefault(false)) {
+                return true
+            }
+        }
+
+        val sizeMatches = expectedSize <= 0L || file.length() == expectedSize
+        if (sizeMatches) {
+            if (expectedSha1.isNullOrBlank()) return true
+            if (sha1().equals(expectedSha1, ignoreCase = true)) return true
+        }
+
+        return if (isJar) hasValidDomreiPatchMarker(file, sha1()) else false
     }
 
     /**
@@ -1020,14 +1109,12 @@ class MinecraftInstanceManager(
      * Accepting that verified patched SHA-1 prevents instance verification from overwriting Android
      * compatibility patches with unpatched Mojang JARs while leaving stale markers behind.
      */
-    private fun hasValidDomreiPatchMarker(file: File): Boolean {
-        if (!file.name.endsWith(".jar")) return false
+    private fun hasValidDomreiPatchMarker(file: File, actualSha1: String): Boolean {
         val parent = file.parentFile ?: return false
         val markerPrefix = "${file.name}.$DOMREI_PATCH_MARKER_PREFIX"
         val markers = parent.listFiles { _, name -> name.startsWith(markerPrefix) }
             ?.takeIf { it.isNotEmpty() }
             ?: return false
-        val actualSha1 = computeSha1(file)
         return markers.any { marker ->
             val markerSuffix = marker.name.removePrefix("${file.name}.")
             val expectedContent = "$markerSuffix:$actualSha1"
@@ -1047,6 +1134,8 @@ class MinecraftInstanceManager(
         urlString: String,
         targetFile: File,
         expectedSha1: String?,
+        reusableDigest: MessageDigest? = null,
+        reusableBuffer: ByteArray? = null,
         onBytesDelta: (Long) -> Unit,
     ): Long {
         currentCoroutineContext().ensureActive()
@@ -1069,9 +1158,13 @@ class MinecraftInstanceManager(
                 error("HTTP $code downloading $urlString")
             }
 
-            val digest = if (!expectedSha1.isNullOrBlank()) MessageDigest.getInstance("SHA-1") else null
+            val digest = if (!expectedSha1.isNullOrBlank()) {
+                (reusableDigest ?: MessageDigest.getInstance("SHA-1")).apply { reset() }
+            } else {
+                null
+            }
             var totalRead = 0L
-            val buffer = ByteArray(16 * 1024)
+            val buffer = reusableBuffer ?: ByteArray(16 * 1024)
 
             conn.inputStream.use { input ->
                 FileOutputStream(tempFile).use { output ->
@@ -1089,18 +1182,14 @@ class MinecraftInstanceManager(
             }
 
             if (digest != null && !expectedSha1.isNullOrBlank()) {
-                val actualSha1 = digest.digest().joinToString("") { "%02x".format(it) }
+                val actualSha1 = digestToHex(digest.digest())
                 if (!actualSha1.equals(expectedSha1, ignoreCase = true)) {
                     tempFile.delete()
                     error("SHA-1 mismatch for ${targetFile.name}: expected $expectedSha1, got $actualSha1")
                 }
             }
 
-            if (targetFile.exists()) targetFile.delete()
-            if (!tempFile.renameTo(targetFile)) {
-                tempFile.copyTo(targetFile, overwrite = true)
-                tempFile.delete()
-            }
+            replaceFileFromTemp(tempFile, targetFile)
             clearDomreiPatchMarkers(targetFile)
             return totalRead
         } catch (t: Throwable) {
@@ -1111,20 +1200,35 @@ class MinecraftInstanceManager(
         }
     }
 
+    private fun replaceFileFromTemp(tempFile: File, targetFile: File) {
+        if (targetFile.exists()) targetFile.delete()
+        if (!tempFile.renameTo(targetFile)) {
+            tempFile.copyTo(targetFile, overwrite = true)
+            tempFile.delete()
+        }
+    }
+
     private fun writeTextAtomic(targetFile: File, text: String) {
         val parent = targetFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
         val temp = File(parent, "${targetFile.name}.tmp")
         temp.writeText(text, Charsets.UTF_8)
-        if (targetFile.exists()) targetFile.delete()
-        if (!temp.renameTo(targetFile)) {
-            temp.copyTo(targetFile, overwrite = true)
-            temp.delete()
-        }
+        replaceFileFromTemp(temp, targetFile)
     }
 
     companion object {
         private const val DOMREI_PATCH_MARKER_PREFIX = "domrei_patch_"
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        private fun digestToHex(bytes: ByteArray): String {
+            val chars = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                chars[i * 2] = HEX_CHARS[v ushr 4]
+                chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(chars)
+        }
 
         fun resolveDefaultRootDir(context: Context): File {
             val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
@@ -1142,9 +1246,13 @@ class MinecraftInstanceManager(
             return targetDir
         }
 
-        fun computeSha1(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-1")
-            val buffer = ByteArray(16 * 1024)
+        fun computeSha1(
+            file: File,
+            reusableDigest: MessageDigest? = null,
+            reusableBuffer: ByteArray? = null,
+        ): String {
+            val digest = (reusableDigest ?: MessageDigest.getInstance("SHA-1")).apply { reset() }
+            val buffer = reusableBuffer ?: ByteArray(16 * 1024)
             file.inputStream().use { input ->
                 while (true) {
                     val read = input.read(buffer)
@@ -1152,7 +1260,7 @@ class MinecraftInstanceManager(
                     digest.update(buffer, 0, read)
                 }
             }
-            return digest.digest().joinToString("") { "%02x".format(it) }
+            return digestToHex(digest.digest())
         }
 
         private fun bytesToMb(bytes: Long): Float =

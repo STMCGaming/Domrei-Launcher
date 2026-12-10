@@ -1,14 +1,18 @@
 package com.domrei.launcher
 
+import android.app.Dialog
 import android.app.NativeActivity
 import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.system.Os
 import android.view.ViewGroup
 import android.view.WindowManager
 import com.domrei.gameengine.HyperOsDisplayOptimizer
+import com.domrei.gameengine.controls.GameControlLayoutDocument
 import com.domrei.gameengine.controls.GameControlOverlayView
 import com.domrei.gameengine.controls.GameControlsStore
 import java.io.File
@@ -28,6 +32,7 @@ class HorizonActivity : NativeActivity() {
     private var gameplayStarted = false
     private var inputRing: HorizonInputRing? = null
     private var controls: GameControlOverlayView? = null
+    private var controlsDialog: Dialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // This activity owns a private process (the manifest sets :horizon), which does not inherit
@@ -47,6 +52,11 @@ class HorizonActivity : NativeActivity() {
         // surface; the Java engine marks it the same way when its GL surface appears.
         HyperOsDisplayOptimizer.updateGameState(this, isLoading = true, uninterrupted = false)
         HorizonLog.note("activity created")
+        // The same touch HUD and layout document the Java engine uses. It has to be its own window:
+        // NativeActivity takes the window's surface and input queue, so a view on its content is
+        // never drawn and never touched. Shown first, the loading dialog created below covers it
+        // until the client presents its first frame.
+        setUpTouchControls()
         // Cover the native window from the moment it appears until the client presents its first
         // frame. Prepare can take minutes on the first launch, and the client's own startup takes
         // tens of seconds after that; a black, unresponsive window in between invites Android's
@@ -68,14 +78,17 @@ class HorizonActivity : NativeActivity() {
                 }
             }
         }
-        // The same touch HUD and layout document the Java engine uses, over the native surface.
-        setUpTouchControls()
     }
 
     /**
      * Puts Domrei's touch HUD over the native window and sends its input to the client through the
      * shared ring [HorizonInputRing]. The layout document is the one the control-layout editor
      * saves, so a Horizon instance shares the player's layouts with every other instance.
+     *
+     * It is a full-screen `Dialog` rather than a view on the activity: `NativeActivity` owns the
+     * window surface and its input queue, so a content view would be invisible and untouchable
+     * (see the AOSP `NativeActivity.onCreate`, which calls `takeSurface`/`takeInputQueue`). A dialog
+     * gets its own window and input channel, like the loading dialog and the Java engine's overlay.
      */
     private fun setUpTouchControls() {
         val file = intent?.getBundleExtra(EXTRA_ENV)?.getString("HORIZON_INPUT_FILE")?.let(::File)
@@ -87,7 +100,16 @@ class HorizonActivity : NativeActivity() {
         val accent = getSharedPreferences(PREFS_APPEARANCE, MODE_PRIVATE)
             .getInt(KEY_ACCENT_ARGB, DEFAULT_ACCENT_ARGB)
         val store = GameControlsStore(this)
-        val document = store.loadDocument(store.loadIndex(this).selectedLayoutId)
+        val loaded = store.loadDocument(store.loadIndex(this).selectedLayoutId)
+        val document = if (loaded.buttons.isEmpty() && loaded.dpads.isEmpty() && loaded.joysticks.isEmpty()) {
+            HorizonDefaultLayout.document()
+        } else {
+            loaded
+        }
+        HorizonLog.note(
+            "touch controls: ${document.buttons.size} buttons, ${document.dpads.size} dpads, " +
+                "${document.joysticks.size} joysticks, hidden=$hidden",
+        )
         val overlay = GameControlOverlayView(
             context = this,
             accentColor = accent,
@@ -96,27 +118,50 @@ class HorizonActivity : NativeActivity() {
             onCameraLookDelta = { dx, dy -> ring.look(dx, dy) },
         ).apply {
             setLayoutDocument(document)
-            setControlsHidden(hidden)
+            // The Java engine's "hide controls" toggle is per game and has no Horizon equivalent;
+            // keep the HUD available here rather than inheriting a state with no way back.
+            setControlsHidden(false)
         }
-        runCatching {
-            addContentView(
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen).apply {
+            setContentView(
                 overlay,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
-        }.onSuccess {
-            controls = overlay
-        }.onFailure {
-            HorizonLog.note("touch controls could not be shown: $it")
+            setCancelable(false)
+            setCanceledOnTouchOutside(false)
+            window?.apply {
+                // The HUD wants touches, not key focus: the native window keeps focus so its
+                // hardware keys, back gesture and IME still reach the client.
+                addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+                addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                )
+                clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                setDimAmount(0f)
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            }
         }
+        runCatching { dialog.show() }
+            .onSuccess {
+                controls = overlay
+                controlsDialog = dialog
+            }
+            .onFailure {
+                HorizonLog.note("touch controls could not be shown: $it")
+            }
     }
 
     override fun onDestroy() {
         HorizonLog.note("activity destroyed (finishing=$isFinishing)")
         loading?.dismiss()
         loading = null
+        runCatching { controlsDialog?.dismiss() }
+        controlsDialog = null
         controls?.let { overlay -> (overlay.parent as? ViewGroup)?.removeView(overlay) }
         controls = null
         inputRing = null

@@ -29,6 +29,11 @@ internal class HorizonInputRing(file: File) {
                 order(ByteOrder.LITTLE_ENDIAN)
             }
         }
+        // A reader maps the same file and starts at index 0, so the indices must start at 0 too;
+        // a file that outlived a session would otherwise replay its events into the new game.
+        buffer.putInt(WRITE_INDEX, 0)
+        buffer.putInt(READ_INDEX, 0)
+        buffer.putInt(IME_INDEX, 0)
     }
 
     fun key(glfwKeyCode: Int, pressed: Boolean) {

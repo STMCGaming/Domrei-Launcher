@@ -110,7 +110,12 @@ internal object HorizonLauncher {
             putString("HORIZON_PREPARE_JOBS", "1")
             // The touch HUD writes into this ring; the client reads it and feeds the events to
             // the running game. See HorizonInputRing and horizon-android's input reader.
-            putString("HORIZON_INPUT_FILE", File(home, "tmp/input.mmap").absolutePath)
+            val inputRing = File(home, "tmp/input.mmap")
+            // The file outlives a launch, and the reader starts at index 0: a leftover ring would
+            // replay the last session's whole history (look drags included) into the new game, as
+            // a burst at world load that freezes it. Start each launch from an empty ring.
+            runCatching { inputRing.delete() }
+            putString("HORIZON_INPUT_FILE", inputRing.absolutePath)
             // winit has no monitor refresh rate on Android, so the F3 line printed "@0Hz". The
             // display's real rate gives it the number the rest of the game already uses.
             putString("HORIZON_REFRESH_MILLIHZ", displayRefreshMillihertz(context).toString())

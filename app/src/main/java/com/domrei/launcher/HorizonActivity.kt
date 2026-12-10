@@ -13,7 +13,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
-import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.core.view.WindowCompat
@@ -45,6 +44,7 @@ class HorizonActivity : NativeActivity() {
     private var controls: GameControlOverlayView? = null
     private var sidebar: GameSidebarOverlay? = null
     private var controlsDialog: Dialog? = null
+    private var imeHost: HorizonImeHost? = null
     private val handler = Handler(Looper.getMainLooper())
     private var imeShown = false
     private val imePoll = object : Runnable {
@@ -54,18 +54,12 @@ class HorizonActivity : NativeActivity() {
                 val wanted = ring.imeWanted()
                 if (wanted != imeShown) {
                     imeShown = wanted
-                    runCatching {
-                        val controller = WindowCompat.getInsetsController(window, window.decorView)
-                        if (wanted) {
-                            controller.show(WindowInsetsCompat.Type.ime())
-                        } else {
-                            controller.hide(WindowInsetsCompat.Type.ime())
-                        }
-                    }
-                    // The HUD's window is above the IME on this ROM. While typing, make it
-                    // transparent and untouchable so the keyboard is visible and receives taps;
-                    // restore it as soon as the text field gives the keyboard back.
-                    setHudVisibleForIme(!wanted)
+                    HorizonLog.note("soft keyboard ${if (wanted) "shown" else "hidden"}")
+                    // The HUD stays on screen and keeps its touches: the keyboard is the system's
+                    // own window and draws above it, so nothing has to be hidden or made
+                    // untouchable. A separate invisible window owns the editable view, because
+                    // the native surface (winit on Android) has no IME text path of its own.
+                    if (wanted) imeHost?.show() else imeHost?.hide()
                 }
             }
             handler.postDelayed(this, 400L)
@@ -139,6 +133,7 @@ class HorizonActivity : NativeActivity() {
         inputRing = ring
         handler.removeCallbacks(imePoll)
         handler.postDelayed(imePoll, 500L)
+        imeHost = HorizonImeHost(this, ring)
         val overlayPrefs = getSharedPreferences(PREFS_GAME_OVERLAY, MODE_PRIVATE)
         val hidden = overlayPrefs.getBoolean(KEY_CONTROLS_HIDDEN, false)
         val accent = getSharedPreferences(PREFS_APPEARANCE, MODE_PRIVATE)
@@ -274,25 +269,6 @@ class HorizonActivity : NativeActivity() {
         return if (empty) HorizonDefaultLayout.document() else loaded
     }
 
-    /**
-     * Shows or hides the HUD around the soft keyboard.
-     *
-     * The HUD's window sits above the IME on this ROM, so leaving it drawn would put the controls
-     * over the keyboard. It is fully transparent and `NOT_TOUCHABLE` while typing, which lets the
-     * IME show through and take taps; restoring it is the same in reverse. Held buttons are let go
-     * while hidden so none stays pressed.
-     */
-    private fun setHudVisibleForIme(visible: Boolean) {
-        controlsRoot?.visibility = if (visible) View.VISIBLE else View.GONE
-        if (!visible) controls?.releaseAllActiveInputs()
-        val window = controlsDialog?.window ?: return
-        if (visible) {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-        } else {
-            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-        }
-    }
-
     /** Edge-to-edge into the cutout, with the system bars hidden, for the HUD's own window. */
     private fun applyFullscreenTo(dialog: Dialog) {
         val window = dialog.window ?: return
@@ -315,6 +291,8 @@ class HorizonActivity : NativeActivity() {
     override fun onDestroy() {
         HorizonLog.note("activity destroyed (finishing=$isFinishing)")
         handler.removeCallbacks(imePoll)
+        imeHost?.dismiss()
+        imeHost = null
         loading?.dismiss()
         loading = null
         runCatching { controlsDialog?.dismiss() }

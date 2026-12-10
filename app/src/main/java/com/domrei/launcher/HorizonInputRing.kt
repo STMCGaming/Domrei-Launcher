@@ -45,8 +45,61 @@ internal class HorizonInputRing(file: File) {
     fun pointer(x: Float, y: Float, down: Boolean) =
         write(TYPE_POINTER, if (down) 1 else 0, 0, 0, x, y)
 
+    /**
+     * Text the soft keyboard committed, as UTF-8 in one or more slots.
+     *
+     * A slot carries [TEXT_BYTES] bytes after its type; longer text is split without breaking a
+     * codepoint. The client joins the pieces into the focused text box.
+     */
+    fun text(value: String) {
+        if (value.isEmpty()) return
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        var start = 0
+        while (start < bytes.size) {
+            var end = minOf(start + TEXT_BYTES, bytes.size)
+            // Do not cut a multi-byte sequence in half: a continuation byte is 10xxxxxx.
+            while (end < bytes.size && (bytes[end].toInt() and 0xC0) == 0x80) end--
+            if (end == start) end = minOf(start + TEXT_BYTES, bytes.size)
+            writeText(bytes, start, end)
+            start = end
+        }
+    }
+
+    /** The keyboard's backspace (GLFW `backspace`). */
+    fun backspace() {
+        key(GLFW_BACKSPACE, true)
+        key(GLFW_BACKSPACE, false)
+    }
+
+    /** The keyboard's enter/done (GLFW `enter`). */
+    fun enter() {
+        key(GLFW_ENTER, true)
+        key(GLFW_ENTER, false)
+    }
+
     /** Whether the client's focused text field is asking for the soft keyboard. */
     fun imeWanted(): Boolean = runCatching { buffer.getInt(IME_INDEX) != 0 }.getOrDefault(false)
+
+    private fun writeText(bytes: ByteArray, start: Int, end: Int) {
+        synchronized(lock) {
+            val write = buffer.getInt(WRITE_INDEX)
+            val read = buffer.getInt(READ_INDEX)
+            if (write - read >= CAPACITY) return
+            val slot = SLOTS + (write and MASK) * STRIDE
+            buffer.putInt(slot, TYPE_TEXT)
+            var offset = TYPE_BYTES
+            for (i in start until end) {
+                buffer.put(slot + offset, bytes[i])
+                offset++
+            }
+            // Zero the rest of the payload so the reader never sees stale bytes.
+            while (offset < STRIDE) {
+                buffer.put(slot + offset, 0)
+                offset++
+            }
+            buffer.putInt(WRITE_INDEX, write + 1)
+        }
+    }
 
     private fun write(type: Int, p1: Int, p2: Int, p3: Int, f1: Float, f2: Float) {
         synchronized(lock) {
@@ -79,5 +132,11 @@ internal class HorizonInputRing(file: File) {
         const val TYPE_MOUSE = 2
         const val TYPE_KEY = 3
         const val TYPE_POINTER = 4
+        const val TYPE_TEXT = 5
+        /** Bytes a text slot carries after its type, up to the 24-byte slot end. */
+        const val TYPE_BYTES = 4
+        const val TEXT_BYTES = STRIDE - TYPE_BYTES
+        const val GLFW_ENTER = 257
+        const val GLFW_BACKSPACE = 259
     }
 }

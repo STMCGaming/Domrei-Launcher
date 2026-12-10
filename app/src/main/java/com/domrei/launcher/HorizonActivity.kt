@@ -6,12 +6,14 @@ import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.core.view.WindowCompat
@@ -60,6 +62,10 @@ class HorizonActivity : NativeActivity() {
                             controller.hide(WindowInsetsCompat.Type.ime())
                         }
                     }
+                    // The HUD's window is above the IME on this ROM. While typing, make it
+                    // transparent and untouchable so the keyboard is visible and receives taps;
+                    // restore it as soon as the text field gives the keyboard back.
+                    setHudVisibleForIme(!wanted)
                 }
             }
             handler.postDelayed(this, 400L)
@@ -233,6 +239,12 @@ class HorizonActivity : NativeActivity() {
                 // hardware keys, back gesture and IME still reach the client.
                 addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
                 addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                // The HUD is simple and static between touches. Render it on the CPU instead of
+                // HWUI's GPU pipeline: the native Vulkan client keeps the Adreno GPU busy, and a
+                // hardware-accelerated HUD can wait seconds for a frame while input backs up
+                // (an input-dispatch ANR).
+                clearFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+                setFormat(PixelFormat.TRANSLUCENT)
                 setLayout(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
@@ -260,6 +272,25 @@ class HorizonActivity : NativeActivity() {
         val loaded = store.loadDocument(layoutId)
         val empty = loaded.buttons.isEmpty() && loaded.dpads.isEmpty() && loaded.joysticks.isEmpty()
         return if (empty) HorizonDefaultLayout.document() else loaded
+    }
+
+    /**
+     * Shows or hides the HUD around the soft keyboard.
+     *
+     * The HUD's window sits above the IME on this ROM, so leaving it drawn would put the controls
+     * over the keyboard. It is fully transparent and `NOT_TOUCHABLE` while typing, which lets the
+     * IME show through and take taps; restoring it is the same in reverse. Held buttons are let go
+     * while hidden so none stays pressed.
+     */
+    private fun setHudVisibleForIme(visible: Boolean) {
+        controlsRoot?.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) controls?.releaseAllActiveInputs()
+        val window = controlsDialog?.window ?: return
+        if (visible) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        }
     }
 
     /** Edge-to-edge into the cutout, with the system bars hidden, for the HUD's own window. */

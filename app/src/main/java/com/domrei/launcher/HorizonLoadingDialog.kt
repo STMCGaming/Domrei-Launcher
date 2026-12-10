@@ -167,8 +167,10 @@ class HorizonLoadingDialog(
         val lines = readTail(file).lineSequence()
             .filter { it.isNotBlank() }
             .toList()
+        // The marker trims the header `HorizonLog.start` wrote, but a verbose client can push it
+        // past the tail window; the tail alone is still this launch's output and is what matters.
         val start = lines.indexOfLast { it.startsWith("horizon: android_main") }
-        if (start >= 0) lines.subList(start, lines.size) else emptyList()
+        if (start >= 0) lines.subList(start, lines.size) else lines
     }.getOrDefault(emptyList())
 
     private fun readTail(file: File): String {

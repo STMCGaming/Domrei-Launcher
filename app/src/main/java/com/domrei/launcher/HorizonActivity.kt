@@ -3,6 +3,7 @@ package com.domrei.launcher
 import android.app.NativeActivity
 import android.os.Bundle
 import android.system.Os
+import java.io.File
 
 /**
  * Horizon's native client, started by [HorizonLauncher].
@@ -14,10 +15,32 @@ import android.system.Os
  * `StackOverflowError` (audio, keyboard, clipboard).
  */
 class HorizonActivity : NativeActivity() {
+    private var loading: HorizonLoadingDialog? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         runCatching {
             Os.setenv("RUST_MIN_STACK", (160L * 1024 * 1024).toString(), true)
         }
         super.onCreate(savedInstanceState)
+        // The first launch prepares its resources on the native thread, which leaves the native
+        // window black for minutes. A non-cancelable dialog keeps the window and its surface
+        // alive while giving taps a responsive window; it closes itself when prepare is done.
+        val resources = File(HorizonLauncher.home(this), "resources")
+        if (!File(resources, "horizon-prepare.json").isFile) {
+            // Show after the activity's window is attached, so the dialog has a valid token.
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed && loading == null) {
+                    runCatching {
+                        loading = HorizonLoadingDialog(this).also { it.show() }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        loading?.dismiss()
+        loading = null
+        super.onDestroy()
     }
 }

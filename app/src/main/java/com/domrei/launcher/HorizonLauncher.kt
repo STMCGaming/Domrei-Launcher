@@ -73,6 +73,11 @@ internal object HorizonLauncher {
         }.joinToString(":")
         setEnv("LD_LIBRARY_PATH", libraryPath)
 
+        // One exporter JVM at a time: the first preparation runs the data generator and several
+        // exporters, and three JVMs at once can push the launcher's process out of memory on a
+        // phone. The loading screen makes the longer wait visible.
+        setEnv("HORIZON_PREPARE_JOBS", "1")
+
         // NativeActivity's glue thread is spawned from RUST_MIN_STACK; without this it gets Rust's
         // default 2 MiB, too small for the guest (and JNI's stack check then fails on audio).
         setEnv("RUST_MIN_STACK", (160L * 1024 * 1024).toString())

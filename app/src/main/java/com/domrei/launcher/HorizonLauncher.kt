@@ -2,8 +2,11 @@ package com.domrei.launcher
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import com.domrei.gameengine.log.EngineLogManager
+import kotlin.math.roundToInt
 import com.domrei.launcher.minecraft.MinecraftInstanceManager
 import java.io.File
 import java.util.zip.ZipInputStream
@@ -108,6 +111,9 @@ internal object HorizonLauncher {
             // The touch HUD writes into this ring; the client reads it and feeds the events to
             // the running game. See HorizonInputRing and horizon-android's input reader.
             putString("HORIZON_INPUT_FILE", File(home, "tmp/input.mmap").absolutePath)
+            // winit has no monitor refresh rate on Android, so the F3 line printed "@0Hz". The
+            // display's real rate gives it the number the rest of the game already uses.
+            putString("HORIZON_REFRESH_MILLIHZ", displayRefreshMillihertz(context).toString())
             // NativeActivity's glue thread is spawned from RUST_MIN_STACK; without this it gets
             // Rust's default 2 MiB, too small for the guest (and JNI's stack check then fails on
             // audio). HorizonActivity sets it too, before loading the library.
@@ -123,6 +129,19 @@ internal object HorizonLauncher {
             intent = intent,
             extraFlags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION,
         )
+    }
+
+    /** The display's refresh rate in millihertz, which winit cannot report on Android. */
+    private fun displayRefreshMillihertz(context: Context): Int {
+        val hz = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.display?.refreshRate
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(WindowManager::class.java)?.defaultDisplay?.refreshRate
+            }
+        }.getOrNull()?.takeIf { it > 0f } ?: 60f
+        return (hz * 1000f).roundToInt()
     }
 
     /**

@@ -45,6 +45,9 @@ internal class HorizonInputRing(file: File) {
     fun pointer(x: Float, y: Float, down: Boolean) =
         write(TYPE_POINTER, if (down) 1 else 0, 0, 0, x, y)
 
+    /** Whether the client's focused text field is asking for the soft keyboard. */
+    fun imeWanted(): Boolean = runCatching { buffer.getInt(IME_INDEX) != 0 }.getOrDefault(false)
+
     private fun write(type: Int, p1: Int, p2: Int, p3: Int, f1: Float, f2: Float) {
         synchronized(lock) {
             val write = buffer.getInt(WRITE_INDEX)
@@ -67,6 +70,7 @@ internal class HorizonInputRing(file: File) {
         const val SIZE = 4096L
         const val WRITE_INDEX = 0
         const val READ_INDEX = 4
+        const val IME_INDEX = 8
         const val SLOTS = 64
         const val STRIDE = 24
         const val CAPACITY = 32

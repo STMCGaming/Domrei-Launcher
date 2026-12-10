@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.system.Os
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -41,6 +43,28 @@ class HorizonActivity : NativeActivity() {
     private var controls: GameControlOverlayView? = null
     private var sidebar: GameSidebarOverlay? = null
     private var controlsDialog: Dialog? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var imeShown = false
+    private val imePoll = object : Runnable {
+        override fun run() {
+            val ring = inputRing
+            if (ring != null) {
+                val wanted = ring.imeWanted()
+                if (wanted != imeShown) {
+                    imeShown = wanted
+                    runCatching {
+                        val controller = WindowCompat.getInsetsController(window, window.decorView)
+                        if (wanted) {
+                            controller.show(WindowInsetsCompat.Type.ime())
+                        } else {
+                            controller.hide(WindowInsetsCompat.Type.ime())
+                        }
+                    }
+                }
+            }
+            handler.postDelayed(this, 400L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // This activity owns a private process (the manifest sets :horizon), which does not inherit
@@ -107,6 +131,8 @@ class HorizonActivity : NativeActivity() {
             ?: return
         val ring = runCatching { HorizonInputRing(file) }.getOrNull() ?: return
         inputRing = ring
+        handler.removeCallbacks(imePoll)
+        handler.postDelayed(imePoll, 500L)
         val overlayPrefs = getSharedPreferences(PREFS_GAME_OVERLAY, MODE_PRIVATE)
         val hidden = overlayPrefs.getBoolean(KEY_CONTROLS_HIDDEN, false)
         val accent = getSharedPreferences(PREFS_APPEARANCE, MODE_PRIVATE)
@@ -257,6 +283,7 @@ class HorizonActivity : NativeActivity() {
 
     override fun onDestroy() {
         HorizonLog.note("activity destroyed (finishing=$isFinishing)")
+        handler.removeCallbacks(imePoll)
         loading?.dismiss()
         loading = null
         runCatching { controlsDialog?.dismiss() }

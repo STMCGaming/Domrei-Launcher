@@ -41,6 +41,10 @@ internal class HorizonInputRing(file: File) {
 
     fun look(dx: Float, dy: Float) = write(TYPE_LOOK, 0, 0, 0, dx, dy)
 
+    /** An empty-screen touch: an absolute position the game turns from or points with. */
+    fun pointer(x: Float, y: Float, down: Boolean) =
+        write(TYPE_POINTER, if (down) 1 else 0, 0, 0, x, y)
+
     private fun write(type: Int, p1: Int, p2: Int, p3: Int, f1: Float, f2: Float) {
         synchronized(lock) {
             val write = buffer.getInt(WRITE_INDEX)
@@ -70,5 +74,6 @@ internal class HorizonInputRing(file: File) {
         const val TYPE_LOOK = 1
         const val TYPE_MOUSE = 2
         const val TYPE_KEY = 3
+        const val TYPE_POINTER = 4
     }
 }

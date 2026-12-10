@@ -7,10 +7,16 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
 import android.system.Os
 import android.view.ViewGroup
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.domrei.gameengine.GameSidebarEdge
+import com.domrei.gameengine.GameSidebarOverlay
 import com.domrei.gameengine.HyperOsDisplayOptimizer
 import com.domrei.gameengine.controls.GameControlLayoutDocument
 import com.domrei.gameengine.controls.GameControlOverlayView
@@ -31,7 +37,9 @@ class HorizonActivity : NativeActivity() {
     private var logFile: File? = null
     private var gameplayStarted = false
     private var inputRing: HorizonInputRing? = null
+    private var controlsRoot: HorizonTouchRoot? = null
     private var controls: GameControlOverlayView? = null
+    private var sidebar: GameSidebarOverlay? = null
     private var controlsDialog: Dialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,6 +56,10 @@ class HorizonActivity : NativeActivity() {
         // The Java engine's GameActivity does the same: the game is interactive, so the system
         // screen timeout must not pause it (and end the native loop) while it is on screen.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Edge-to-edge into the camera cutout, with the status and navigation bars hidden, exactly
+        // as the Java game and the launcher do. Without it the black native window stops below the
+        // nav bar and a punch-hole leaves a black corner.
+        configureFullScreenWithCutout()
         // HyperOS treats a registered gameplay session differently from an unknown native
         // surface; the Java engine marks it the same way when its GL surface appears.
         HyperOsDisplayOptimizer.updateGameState(this, isLoading = true, uninterrupted = false)
@@ -95,21 +107,18 @@ class HorizonActivity : NativeActivity() {
             ?: return
         val ring = runCatching { HorizonInputRing(file) }.getOrNull() ?: return
         inputRing = ring
-        val hidden = getSharedPreferences(PREFS_GAME_OVERLAY, MODE_PRIVATE)
-            .getBoolean(KEY_CONTROLS_HIDDEN, false)
+        val overlayPrefs = getSharedPreferences(PREFS_GAME_OVERLAY, MODE_PRIVATE)
+        val hidden = overlayPrefs.getBoolean(KEY_CONTROLS_HIDDEN, false)
         val accent = getSharedPreferences(PREFS_APPEARANCE, MODE_PRIVATE)
             .getInt(KEY_ACCENT_ARGB, DEFAULT_ACCENT_ARGB)
         val store = GameControlsStore(this)
-        val loaded = store.loadDocument(store.loadIndex(this).selectedLayoutId)
-        val document = if (loaded.buttons.isEmpty() && loaded.dpads.isEmpty() && loaded.joysticks.isEmpty()) {
-            HorizonDefaultLayout.document()
-        } else {
-            loaded
-        }
+        val index = store.loadIndex(this)
+        val document = usableDocument(store, index.selectedLayoutId)
         HorizonLog.note(
             "touch controls: ${document.buttons.size} buttons, ${document.dpads.size} dpads, " +
                 "${document.joysticks.size} joysticks, hidden=$hidden",
         )
+
         val overlay = GameControlOverlayView(
             context = this,
             accentColor = accent,
@@ -118,13 +127,74 @@ class HorizonActivity : NativeActivity() {
             onCameraLookDelta = { dx, dy -> ring.look(dx, dy) },
         ).apply {
             setLayoutDocument(document)
-            // The Java engine's "hide controls" toggle is per game and has no Horizon equivalent;
-            // keep the HUD available here rather than inheriting a state with no way back.
-            setControlsHidden(false)
+            setControlsHidden(hidden)
         }
+
+        // Empty-screen touches the controls and the sidebar leave alone: a camera drag in a world,
+        // a pointer in a screen, a click on a tap. The Java engine gets these from its game surface.
+        val root = HorizonTouchRoot(this).apply {
+            onPointer = { x, y, down -> ring.pointer(x, y, down) }
+            onTap = { x, y ->
+                ring.pointer(x, y, true)
+                ring.mouseButton(0, true)
+                ring.mouseButton(0, false)
+                ring.pointer(x, y, false)
+            }
+        }
+        root.addView(
+            overlay,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        val savedEdge = overlayPrefs.getString(KEY_SIDEBAR_EDGE, GameSidebarEdge.LEFT.name)
+        val sidebarView = GameSidebarOverlay(
+            context = this,
+            accentColor = accent,
+            initialEdge = GameSidebarEdge.entries.firstOrNull { it.name == savedEdge } ?: GameSidebarEdge.LEFT,
+            initialEdgeFraction = overlayPrefs.getFloat(KEY_SIDEBAR_FRACTION, 0.5f),
+            // The native client sizes its own surface, so the Display sliders are inert here.
+            initialResolutionScale = 100,
+            initialFpsEnabled = overlayPrefs.getBoolean(KEY_FPS_DISPLAY_ENABLED, false),
+            initialControlsHidden = hidden,
+            initialControlLayouts = index.layouts,
+            initialSelectedControlLayoutId = index.selectedLayoutId,
+            resolveResolutionPreview = { _ ->
+                (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) to
+                    (root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels)
+            },
+            onEdgeCommitted = { edge, fraction ->
+                overlayPrefs.edit()
+                    .putString(KEY_SIDEBAR_EDGE, edge.name)
+                    .putFloat(KEY_SIDEBAR_FRACTION, fraction)
+                    .apply()
+            },
+            onResolutionScaleCommitted = {},
+            onFpsDisplayChanged = { enabled ->
+                overlayPrefs.edit().putBoolean(KEY_FPS_DISPLAY_ENABLED, enabled).apply()
+            },
+            onControlsHiddenChanged = { controlsHidden ->
+                overlay.setControlsHidden(controlsHidden)
+                overlayPrefs.edit().putBoolean(KEY_CONTROLS_HIDDEN, controlsHidden).apply()
+            },
+            onControlLayoutSelected = { summary ->
+                store.selectLayout(summary.id, this)
+                overlay.setLayoutDocument(usableDocument(store, summary.id))
+            },
+        ).apply { bringToFront() }
+        root.addView(
+            sidebarView,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
         val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen).apply {
             setContentView(
-                overlay,
+                root,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -146,14 +216,43 @@ class HorizonActivity : NativeActivity() {
                 setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             }
         }
+        applyFullscreenTo(dialog)
         runCatching { dialog.show() }
             .onSuccess {
+                controlsRoot = root
                 controls = overlay
+                sidebar = sidebarView
                 controlsDialog = dialog
             }
             .onFailure {
                 HorizonLog.note("touch controls could not be shown: $it")
             }
+    }
+
+    /** The editor's saved layout, or the built-in one when there is nothing usable on disk. */
+    private fun usableDocument(store: GameControlsStore, layoutId: String): GameControlLayoutDocument {
+        val loaded = store.loadDocument(layoutId)
+        val empty = loaded.buttons.isEmpty() && loaded.dpads.isEmpty() && loaded.joysticks.isEmpty()
+        return if (empty) HorizonDefaultLayout.document() else loaded
+    }
+
+    /** Edge-to-edge into the cutout, with the system bars hidden, for the HUD's own window. */
+    private fun applyFullscreenTo(dialog: Dialog) {
+        val window = dialog.window ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
     override fun onDestroy() {
@@ -162,6 +261,8 @@ class HorizonActivity : NativeActivity() {
         loading = null
         runCatching { controlsDialog?.dismiss() }
         controlsDialog = null
+        controlsRoot = null
+        sidebar = null
         controls?.let { overlay -> (overlay.parent as? ViewGroup)?.removeView(overlay) }
         controls = null
         inputRing = null
@@ -189,6 +290,9 @@ class HorizonActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         HorizonLog.note("activity resumed")
+        // A transient swipe can reveal the bars; put them back when the game returns.
+        hideSystemBarsImmersive()
+        controlsDialog?.let { applyFullscreenTo(it) }
         HyperOsDisplayOptimizer.updateGameState(
             this,
             isLoading = !gameplayStarted,
@@ -210,6 +314,10 @@ class HorizonActivity : NativeActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         HorizonLog.note("window focus: $hasFocus")
+        if (hasFocus) {
+            hideSystemBarsImmersive()
+            controlsDialog?.let { applyFullscreenTo(it) }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -254,6 +362,9 @@ class HorizonActivity : NativeActivity() {
         private const val PREFS_APPEARANCE = "domrei_appearance"
         private const val KEY_ACCENT_ARGB = "accent_color_argb"
         private const val KEY_CONTROLS_HIDDEN = "controls_hidden"
+        private const val KEY_FPS_DISPLAY_ENABLED = "fps_display_enabled"
+        private const val KEY_SIDEBAR_EDGE = "sidebar_edge"
+        private const val KEY_SIDEBAR_FRACTION = "sidebar_fraction"
         private const val DEFAULT_ACCENT_ARGB = 0xFF7CC4FF.toInt()
     }
 }

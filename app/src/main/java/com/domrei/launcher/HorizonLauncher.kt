@@ -2,7 +2,7 @@ package com.domrei.launcher
 
 import android.content.Context
 import android.content.Intent
-import android.system.Os
+import android.os.Bundle
 import com.domrei.gameengine.log.EngineLogManager
 import com.domrei.launcher.minecraft.MinecraftInstanceManager
 import java.io.File
@@ -71,53 +71,58 @@ internal object HorizonLauncher {
             ),
         )
 
-        // The client's launch options (`--resources`, `--game-dir`, `--home`).
-        setEnv("HORIZON_RESOURCES", resources.absolutePath)
-        setEnv("HORIZON_GAME_DIR", gameDir.absolutePath)
-        // `--home` holds the client's own `logs/` and `crash-reports/`; the launcher's log
-        // (`HORIZON_LOG_FILE`) is separate and lives with the Java engine's.
-        setEnv("HORIZON_HOME", home.absolutePath)
-        setEnv("HORIZON_LOG_FILE", logFile.absolutePath)
         // Extract the bundled preparer root on the first launch; it can take a moment, and the
         // log session above already exists for it.
         ensureRoot(context)
-        // horizon-prepare's inputs: the bundled root and the player's own Minecraft, which the
-        // launcher lays out like the official launcher (versions/, libraries/, assets/).
-        setEnv("HORIZON_PREPARE_ROOT", root.absolutePath)
-        setEnv("HORIZON_MINECRAFT_DIR", instanceManager.rootDir.absolutePath)
-        val serverJar = File(instanceManager.rootDir, "horizon-server-${instance.mcVersion}.jar")
-        if (serverJar.isFile) setEnv("HORIZON_SERVER_JAR", serverJar.absolutePath)
-        if (!javaHome.isNullOrBlank()) {
-            setEnv("HORIZON_JAVA_HOME", javaHome)
+
+        // The client's launch options (`--resources`, `--game-dir`, `--home`) and the rest of its
+        // environment. HorizonActivity runs in its own process, which does not inherit the
+        // launcher's setenv calls, so the values travel as extras and are applied there before
+        // super.onCreate starts the native glue thread.
+        val env = Bundle().apply {
+            putString("HORIZON_RESOURCES", resources.absolutePath)
+            putString("HORIZON_GAME_DIR", gameDir.absolutePath)
+            // `--home` holds the client's own `logs/` and `crash-reports/`; the launcher's log
+            // (`HORIZON_LOG_FILE`) is separate and lives with the Java engine's.
+            putString("HORIZON_HOME", home.absolutePath)
+            putString("HORIZON_LOG_FILE", logFile.absolutePath)
+            // horizon-prepare's inputs: the bundled root and the player's own Minecraft, which the
+            // launcher lays out like the official launcher (versions/, libraries/, assets/).
+            putString("HORIZON_PREPARE_ROOT", root.absolutePath)
+            putString("HORIZON_MINECRAFT_DIR", instanceManager.rootDir.absolutePath)
+            val serverJar = File(instanceManager.rootDir, "horizon-server-${instance.mcVersion}.jar")
+            if (serverJar.isFile) putString("HORIZON_SERVER_JAR", serverJar.absolutePath)
+            if (!javaHome.isNullOrBlank()) putString("HORIZON_JAVA_HOME", javaHome)
+            // The JRE's `java` links libc++_shared.so (in the app's native lib dir) with no rpath.
+            putString(
+                "LD_LIBRARY_PATH",
+                buildList {
+                    if (!javaHome.isNullOrBlank()) add(File(javaHome, "lib").absolutePath)
+                    add(context.applicationInfo.nativeLibraryDir)
+                }.joinToString(":"),
+            )
+            // One exporter JVM at a time: the first preparation runs the data generator and several
+            // exporters, and three JVMs at once can push the app's process out of memory on a
+            // phone. The loading screen makes the longer wait visible.
+            putString("HORIZON_PREPARE_JOBS", "1")
+            // The touch HUD writes into this ring; the client reads it and feeds the events to
+            // the running game. See HorizonInputRing and horizon-android's input reader.
+            putString("HORIZON_INPUT_FILE", File(home, "tmp/input.mmap").absolutePath)
+            // NativeActivity's glue thread is spawned from RUST_MIN_STACK; without this it gets
+            // Rust's default 2 MiB, too small for the guest (and JNI's stack check then fails on
+            // audio). HorizonActivity sets it too, before loading the library.
+            putString("RUST_MIN_STACK", (160L * 1024 * 1024).toString())
         }
-        // The JRE's `java` links libc++_shared.so (in the app's native lib dir) with no rpath.
-        val libraryPath = buildList {
-            if (!javaHome.isNullOrBlank()) add(File(javaHome, "lib").absolutePath)
-            add(context.applicationInfo.nativeLibraryDir)
-        }.joinToString(":")
-        setEnv("LD_LIBRARY_PATH", libraryPath)
-
-        // One exporter JVM at a time: the first preparation runs the data generator and several
-        // exporters, and three JVMs at once can push the launcher's process out of memory on a
-        // phone. The loading screen makes the longer wait visible.
-        setEnv("HORIZON_PREPARE_JOBS", "1")
-
-        // NativeActivity's glue thread is spawned from RUST_MIN_STACK; without this it gets Rust's
-        // default 2 MiB, too small for the guest (and JNI's stack check then fails on audio).
-        setEnv("RUST_MIN_STACK", (160L * 1024 * 1024).toString())
 
         val intent = Intent().apply {
             setClassName(context.packageName, HorizonActivity::class.java.name)
+            putExtra(HorizonActivity.EXTRA_ENV, env)
+            putExtra(HorizonActivity.EXTRA_LOG_FILE, logFile.absolutePath)
         }
         context.startActivityNoTransition(
             intent = intent,
             extraFlags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION,
         )
-    }
-
-    private fun setEnv(key: String, value: String) {
-        // android.system.Os.setenv is API 21+; minSdk is 24.
-        runCatching { Os.setenv(key, value, true) }
     }
 
     /**

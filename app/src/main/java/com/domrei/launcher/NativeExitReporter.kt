@@ -52,7 +52,11 @@ internal object NativeExitReporter {
             .getLong(KEY_REPORTED_AT, 0L)
         val exit = exits
             .asSequence()
-            .filter { it.processName == appContext.packageName }
+            // Horizon's native client runs in its own `:horizon` process, so its exits arrive
+            // under that name; a Java crash in the launcher process arrives under the package.
+            .filter {
+                it.processName == appContext.packageName || it.processName.endsWith(":horizon")
+            }
             .filter { it.timestamp > reportedAt }
             .filter { it.timestamp >= apkUpdateTime }
             .filter { worthReporting(it) }

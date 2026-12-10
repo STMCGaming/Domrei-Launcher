@@ -52,6 +52,19 @@ internal object HorizonLog {
         return latest
     }
 
+    /**
+     * Points at a log the launcher started, without starting a tailer.
+     *
+     * Horizon's activity runs in its own process, where [start]'s `EngineLogManager` session is not
+     * available; the launcher's tailer mirrors the file into the session log. [note] still needs
+     * the path, and so does the loading dialog.
+     */
+    @Synchronized
+    fun attach(file: File?) {
+        tailer = null
+        latest = file
+    }
+
     /** Stops the tailer when its activity ends; a newer launch's tailer is left alone. */
     @Synchronized
     fun stopIf(file: File) {

@@ -53,12 +53,16 @@
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:theme="@style/Theme.DomreiControlLayoutEditor" />
-        <!-- Horizon's native client (libmain.so), started for a Horizon instance. It runs in the
-             launcher's own process, so the environment the launcher sets before starting it
-             (HORIZON_RESOURCES, HORIZON_GAME_DIR, ...) is seen by the client's android_main. -->
+        <!-- Horizon's native client (libmain.so), started for a Horizon instance. It gets its own
+             process: the client installs process-wide state (the engine platform and registration
+             seal) that cannot be installed a second time, so a launch that reuses the launcher
+             process after a previous session would exit(1) a second after the menu. The launcher
+             passes the environment the client's android_main reads as intent extras, which
+             HorizonActivity applies before super.onCreate starts the native glue thread. -->
         <activity
             android:name=".HorizonActivity"
             android:exported="false"
+            android:process=":horizon"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|uiMode"
             android:screenOrientation="sensorLandscape"
             android:theme="@style/Theme.DomreiGameActivity">

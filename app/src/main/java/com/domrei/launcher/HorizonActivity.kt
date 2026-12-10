@@ -16,11 +16,13 @@ import java.io.File
  */
 class HorizonActivity : NativeActivity() {
     private var loading: HorizonLoadingDialog? = null
+    private var logFile: File? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         runCatching {
             Os.setenv("RUST_MIN_STACK", (160L * 1024 * 1024).toString(), true)
         }
+        logFile = HorizonLog.file
         super.onCreate(savedInstanceState)
         // The first launch prepares its resources on the native thread, which leaves the native
         // window black for minutes. A non-cancelable dialog keeps the window and its surface
@@ -42,5 +44,8 @@ class HorizonActivity : NativeActivity() {
         loading?.dismiss()
         loading = null
         super.onDestroy()
+        // NativeActivity has waited for android_main to stop; its last lines are in latest.log.
+        logFile?.let { HorizonLog.stopIf(it) }
+        logFile = null
     }
 }

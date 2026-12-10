@@ -3,6 +3,7 @@ package com.domrei.launcher
 import android.content.Context
 import android.content.Intent
 import android.system.Os
+import com.domrei.gameengine.log.EngineLogManager
 import com.domrei.launcher.minecraft.MinecraftInstanceManager
 import java.io.File
 import java.util.zip.ZipInputStream
@@ -35,6 +36,7 @@ internal object HorizonLauncher {
         context: Context,
         instance: LauncherInstance,
         instanceManager: MinecraftInstanceManager,
+        logManager: EngineLogManager,
         javaHome: String? = null,
     ) {
         // The client links AAudio, which exists only from Android 8.0 (API 26).
@@ -48,15 +50,37 @@ internal object HorizonLauncher {
         }
         val home = home(context)
         val resources = File(home, "resources")
-        val root = ensureRoot(context)
+        val root = File(home, "root")
         val logs = File(home, "logs")
         val gameDir = instanceManager.gameDirFor(instance.id)
         listOf(home, resources, logs, gameDir).forEach { it.mkdirs() }
 
+        // Horizon logs beside the Java engine's: `latest.log` for the native client's output and
+        // a `session-…-<instance>.log` the log thread mirrors it into. Starting with the details
+        // means the launcher's lines are not copied twice.
+        val logFile = HorizonLog.start(
+            logManager = logManager,
+            instanceName = instance.name,
+            details = listOf(
+                "[Horizon] Minecraft ${instance.mcVersion}",
+                "[Horizon] Root: ${root.absolutePath}",
+                "[Horizon] Resources: ${resources.absolutePath}",
+                "[Horizon] Game directory: ${gameDir.absolutePath}",
+                "[Horizon] Game log: ${File(home, "logs/latest.log").absolutePath}",
+                "[Horizon] Java: ${javaHome ?: "in-app default"}",
+            ),
+        )
+
         // The client's launch options (`--resources`, `--game-dir`, `--home`).
         setEnv("HORIZON_RESOURCES", resources.absolutePath)
         setEnv("HORIZON_GAME_DIR", gameDir.absolutePath)
-        setEnv("HORIZON_HOME", logs.absolutePath)
+        // `--home` holds the client's own `logs/` and `crash-reports/`; the launcher's log
+        // (`HORIZON_LOG_FILE`) is separate and lives with the Java engine's.
+        setEnv("HORIZON_HOME", home.absolutePath)
+        setEnv("HORIZON_LOG_FILE", logFile.absolutePath)
+        // Extract the bundled preparer root on the first launch; it can take a moment, and the
+        // log session above already exists for it.
+        ensureRoot(context)
         // horizon-prepare's inputs: the bundled root and the player's own Minecraft, which the
         // launcher lays out like the official launcher (versions/, libraries/, assets/).
         setEnv("HORIZON_PREPARE_ROOT", root.absolutePath)

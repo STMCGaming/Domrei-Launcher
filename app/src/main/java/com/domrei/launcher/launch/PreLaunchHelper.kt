@@ -391,6 +391,7 @@ val initialAccount = bridge.selectedAccount
                             context = bridge.context,
                             instance = targetInstance,
                             instanceManager = bridge.instanceManager,
+                            logManager = bridge.gameEngine.logManager,
                             javaHome = effectiveJavaHome,
                         )
                         return

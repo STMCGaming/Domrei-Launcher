@@ -125,7 +125,7 @@ class HorizonLoadingDialog(private val activity: Activity) :
                 )
             },
         )
-        // Give android_main a moment to truncate the previous run's log before reading it.
+        // Give android_main a moment to write its first line before reading the log.
         handler.postDelayed(poll, 1000L)
     }
 
@@ -151,10 +151,12 @@ class HorizonLoadingDialog(private val activity: Activity) :
 
     /** The lines `android_main` wrote for this launch, or none before it started. */
     private fun currentRunLines(): List<String> = runCatching {
-        val file = File(activity.filesDir, "horizon-out.log")
+        // The native client appends to the launcher's `latest.log` when HORIZON_LOG_FILE names
+        // it; a bare launch (the standalone app) still uses the internal fallback.
+        val file = HorizonLog.file ?: File(activity.filesDir, "horizon-out.log")
         if (!file.isFile) return emptyList()
-        // The native entry point truncates the log before preparing. Until that write lands,
-        // the file still holds the previous run's lines (and possibly its failure).
+        // The log session was reset just before the activity started. Until the native entry
+        // point writes its first line, the header here is all the file holds.
         if (file.lastModified() + 2000L < startedAt) return emptyList()
         val lines = file.readText(Charsets.UTF_8).lineSequence()
             .filter { it.isNotBlank() }

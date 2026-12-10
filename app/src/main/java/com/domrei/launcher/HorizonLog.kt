@@ -58,6 +58,16 @@ internal object HorizonLog {
         if (latest == file) stopLocked()
     }
 
+    /**
+     * Writes an activity or memory event to the launch's `latest.log`, so a close that never
+     * reaches the native client (a pause, a destroy, the system reclaiming the process) leaves a
+     * trace. The tailer mirrors the line into the session log like the native client's output.
+     */
+    fun note(line: String) {
+        val file = latest ?: return
+        runCatching { file.appendText("[Horizon] $line\n", Charsets.UTF_8) }
+    }
+
     private fun stopLocked() {
         tailer?.let { thread ->
             thread.interrupt()

@@ -117,6 +117,7 @@ class LauncherActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NativeExitReporter.reportIfNew(this)
         if (CrashReporter.launchCrashActivityIfPending(this)) {
             return
         }

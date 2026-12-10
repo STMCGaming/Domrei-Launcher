@@ -82,7 +82,16 @@ dependencies {
 // no-op when it is absent, so the launcher still builds without Horizon checked out.
 val horizonDir: String? =
     (findProperty("horizonDir") as String?) ?: System.getenv("HORIZON_DIR")
-val horizonVariant: String = (findProperty("horizonVariant") as String?) ?: "debug"
+// Prefer an optimized client when the checkout has one: an unoptimized `debug` libmain starts the
+// game several times slower and uses much more memory. `-PhorizonVariant=` still forces a choice.
+val horizonVariant: String =
+    (findProperty("horizonVariant") as String?)
+        ?: horizonDir?.let { dir ->
+            listOf("fast", "release", "debug").firstOrNull { variant ->
+                file("$dir/target/aarch64-linux-android/$variant/libmain.so").isFile
+            }
+        }
+        ?: "debug"
 
 val stageHorizonNativeLib = tasks.register<Copy>("stageHorizonNativeLib") {
     val source = horizonDir?.let { file("$it/target/aarch64-linux-android/$horizonVariant/libmain.so") }

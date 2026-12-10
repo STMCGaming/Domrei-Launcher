@@ -41,4 +41,38 @@ class HorizonLogTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun activityNotesGoToBothLogs() {
+        val dir = Files.createTempDirectory("horizon-log-note-test").toFile()
+        var latest: File? = null
+        try {
+            val manager = EngineLogManager(File(dir, "logs"))
+            latest = HorizonLog.start(manager, "Test Instance")
+            val session = requireNotNull(manager.activeSessionLogFile)
+
+            HorizonLog.note("activity paused")
+            HorizonLog.note("memory trim: running low (10)")
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline) {
+                val text = runCatching { session.readText() }.getOrDefault("")
+                if (text.contains("[Horizon] memory trim: running low (10)")) break
+                Thread.sleep(50L)
+            }
+
+            val latestText = latest.readText()
+            assertTrue(latestText, latestText.contains("[Horizon] activity paused"))
+            assertTrue(latestText, latestText.contains("[Horizon] memory trim: running low (10)"))
+            val sessionText = session.readText()
+            assertTrue(sessionText, sessionText.contains("[Horizon] activity paused"))
+            assertTrue(
+                sessionText,
+                sessionText.contains("[Horizon] memory trim: running low (10)"),
+            )
+        } finally {
+            latest?.let { HorizonLog.stopIf(it) }
+            dir.deleteRecursively()
+        }
+    }
 }
